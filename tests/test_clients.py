@@ -20,6 +20,8 @@ class FakeAPI:
 
     # Credentials whose login should fail, shared across instances.
     invalid: set[tuple[str, str]] = set()
+    # Premium payload per username in the login response (absent: no membership).
+    premium: dict[str, dict] = {}
 
     def __init__(self, username, password, base_url, timeout, auto_login):
         self.username = username
@@ -38,7 +40,7 @@ class FakeAPI:
         if (self.username, self.password) in FakeAPI.invalid:
             raise InvalidCredentialsError("Invalid credentials")
         self.is_logged_in = True
-        return {}
+        return {"data": {"user": {"premium": FakeAPI.premium.get(self.username)}}}
 
     async def close(self):
         self.closed = True
@@ -52,6 +54,7 @@ def registry(monkeypatch):
     monkeypatch.setattr(server, "_clients", server.OrderedDict())
     monkeypatch.setattr(server, "_pending_closes", set())
     monkeypatch.setattr(FakeAPI, "invalid", set())
+    monkeypatch.setattr(FakeAPI, "premium", {})
     # Shop settings come from a clean environment, not the developer's shell.
     monkeypatch.delenv("ROHLIK_SITE", raising=False)
     monkeypatch.delenv("ROHLIK_BASE_URL", raising=False)
@@ -395,3 +398,19 @@ class TestEviction:
 
         assert not registry
         assert first.closed and second.closed
+
+
+class TestPremiumMembership:
+    async def test_login_records_membership_per_account(self, headers, registry):
+        FakeAPI.premium["member@example.com"] = {"active": True}
+
+        headers("member@example.com", "pw")
+        member = await server.get_client()
+        headers("plain@example.com", "pw")
+        plain = await server.get_client()
+
+        assert server._premium_member(member) is True
+        assert server._premium_member(plain) is False
+
+    def test_unknown_client_is_unknown(self):
+        assert server._premium_member(object()) is None

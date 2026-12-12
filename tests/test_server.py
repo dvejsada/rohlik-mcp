@@ -8,6 +8,7 @@ import json
 from datetime import UTC, datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock
 
+import aiohttp
 import pytest
 from fastmcp import Client
 from rohlik_api import (
@@ -268,25 +269,52 @@ def _card(pid, name="Milk"):
     )
 
 
+def _page(ids, ads=()):
+    """A favourites-page response from the shop's HTTP client."""
+    response = MagicMock()
+    response.raise_for_status = MagicMock()
+    response.json.return_value = {
+        "data": {
+            "productIds": list(ids),
+            "interactiveProductCardAds": [{"productId": pid} for pid in ads],
+        }
+    }
+    return response
+
+
+def _favourites(client, *pages):
+    """Serve ``pages`` (responses or exceptions) in turn; cards echo their IDs."""
+    client.products._http = MagicMock()
+    client.products._http.get = AsyncMock(side_effect=list(pages))
+    client.products.get_cards = AsyncMock(
+        side_effect=lambda chunk, category_type: [_card(pid) for pid in chunk]
+    )
+
+
 class TestFavouriteProducts:
     async def test_returns_cards_and_total(self, mock_client):
-        mock_client.products.get_favourite_ids = AsyncMock(return_value=[3, 1, 2])
-        mock_client.products.get_cards = AsyncMock(return_value=[_card(3), _card(1)])
+        _favourites(mock_client, _page([3, 1, 2]))
 
         result = await server.get_favourite_products(limit=2)
 
-        assert result["total"] == 3
+        assert (result["total"], result["has_more"]) == (3, True)
         assert [p["id"] for p in result["products"]] == [3, 1]
         assert result["products"][0]["image"].endswith("/3/3.jpg")
         # Only the cards that are returned are fetched.
         mock_client.products.get_cards.assert_awaited_once_with([3, 1], category_type="favorite")
 
+    async def test_stops_paging_once_limit_is_reached(self, mock_client):
+        _favourites(mock_client, _page(range(1, 51)), _page(range(51, 101)))
+
+        result = await server.get_favourite_products(limit=5)
+
+        assert mock_client.products._http.get.await_count == 1
+        assert "page=0" in mock_client.products._http.get.await_args.args[0]
+        assert (result["total"], result["has_more"]) == (None, True)
+        assert len(result["products"]) == 5
+
     async def test_large_lists_are_fetched_in_chunks(self, mock_client):
-        ids = list(range(1, 121))
-        mock_client.products.get_favourite_ids = AsyncMock(return_value=ids)
-        mock_client.products.get_cards = AsyncMock(
-            side_effect=lambda chunk, category_type: [_card(pid) for pid in chunk]
-        )
+        _favourites(mock_client, _page(range(1, 51)), _page(range(51, 101)), _page(range(101, 121)))
 
         result = await server.get_favourite_products(limit=500)
 
@@ -295,43 +323,68 @@ class TestFavouriteProducts:
             50,
             20,
         ]
+        assert (result["total"], result["has_more"]) == (120, False)
         assert len(result["products"]) == 120
 
-    async def test_no_favourites(self, mock_client):
-        mock_client.products.get_favourite_ids = AsyncMock(return_value=[])
-        mock_client.products.get_cards = AsyncMock()
-
-        assert await server.get_favourite_products() == {"total": 0, "products": []}
-        mock_client.products.get_cards.assert_not_awaited()
-
-    async def test_failures_are_errors(self, mock_client):
-        mock_client.products.get_favourite_ids = AsyncMock(return_value=None)
-        assert "error" in await server.get_favourite_products()
-
-        mock_client.products.get_favourite_ids = AsyncMock(return_value=[1])
-        mock_client.products.get_cards = AsyncMock(return_value=None)
-        assert "error" in await server.get_favourite_products()
-
-        mock_client.products.get_favourite_ids = AsyncMock(
-            side_effect=APIRequestFailedError("relogin failed")
-        )
-        assert await server.get_favourite_products() == {"error": "relogin failed"}
-
-    async def test_unreadable_cards_are_an_error(self, mock_client):
-        """A non-JSON 200 makes get_cards raise ValueError (JSONDecodeError)."""
-        mock_client.products.get_favourite_ids = AsyncMock(return_value=[1])
-        mock_client.products.get_cards = AsyncMock(
-            side_effect=json.JSONDecodeError("Expecting value", "<html>", 0)
-        )
+    async def test_sponsored_and_duplicate_entries_are_left_out(self, mock_client):
+        _favourites(mock_client, _page([1, 9, 2, 1], ads=[9]))
 
         result = await server.get_favourite_products()
 
-        assert "unreadable" in result["error"]
+        assert [p["id"] for p in result["products"]] == [1, 2]
+        assert result["total"] == 2
+
+    async def test_no_favourites(self, mock_client):
+        _favourites(mock_client, _page([]))
+
+        result = await server.get_favourite_products()
+
+        assert result == {"total": 0, "has_more": False, "products": []}
+        mock_client.products.get_cards.assert_not_awaited()
+
+    async def test_a_later_page_failure_keeps_what_was_read(self, mock_client):
+        _favourites(mock_client, _page(range(1, 51)), aiohttp.ClientError("reset"))
+
+        result = await server.get_favourite_products(limit=100)
+
+        assert (result["total"], result["has_more"]) == (None, True)
+        assert len(result["products"]) == 50
+
+    @pytest.mark.parametrize(
+        "first_page",
+        [aiohttp.ClientError("down"), json.JSONDecodeError("Expecting value", "<html>", 0)],
+    )
+    async def test_a_first_page_failure_is_an_error(self, mock_client, first_page):
+        _favourites(mock_client, first_page)
+        assert "error" in await server.get_favourite_products()
+
+    async def test_falls_back_to_the_library_without_its_http_client(self, mock_client):
+        del mock_client.products._http
+        mock_client.products.get_favourite_ids = AsyncMock(return_value=[3, 1])
+        mock_client.products.get_cards = AsyncMock(return_value=[_card(3)])
+
+        result = await server.get_favourite_products(limit=1)
+
+        assert (result["total"], result["has_more"]) == (2, True)
+
+    async def test_card_failures_are_errors(self, mock_client):
+        _favourites(mock_client, _page([1]))
+        mock_client.products.get_cards = AsyncMock(return_value=None)
+        assert "error" in await server.get_favourite_products()
+
+        _favourites(mock_client, _page([1]))
+        mock_client.products.get_cards = AsyncMock(
+            side_effect=json.JSONDecodeError("Expecting value", "<html>", 0)
+        )
+        assert "unreadable" in (await server.get_favourite_products())["error"]
+
+        _favourites(mock_client, APIRequestFailedError("relogin failed"))
+        assert await server.get_favourite_products() == {"error": "relogin failed"}
 
     async def test_invalid_limit_makes_no_request(self, mock_client):
-        mock_client.products.get_favourite_ids = AsyncMock()
+        _favourites(mock_client)
         assert "error" in await server.get_favourite_products(limit=0)
-        mock_client.products.get_favourite_ids.assert_not_awaited()
+        mock_client.products._http.get.assert_not_awaited()
 
 
 class TestCartTools:
@@ -1073,3 +1126,100 @@ class TestDeliverySlots:
 
         mock_client.delivery.get_slots = AsyncMock(side_effect=APIRequestFailedError("down"))
         assert await server.get_next_delivery_slots() == {"error": "down"}
+
+
+def _unreadable():
+    return json.JSONDecodeError("Expecting value", "<html>", 0)
+
+
+class TestUnreadableShopAnswers:
+    """A non-JSON answer (e.g. a maintenance page) is an error result, not a crash."""
+
+    async def test_simple_tools(self, mock_client):
+        mock_client.delivery.get_info = AsyncMock(side_effect=_unreadable())
+        result = await server.get_delivery_info()
+        assert result["error"].startswith("The shop sent an unreadable answer")
+
+    async def test_bulk_lookups_fail_per_id(self, mock_client):
+        mock_client.orders.get_items = AsyncMock(side_effect=[_unreadable(), []])
+
+        result = await server.get_order_items([1, 2])
+
+        assert "unreadable" in result["1"]["error"]
+        assert result["2"] == []
+
+    async def test_other_value_errors_still_raise(self, mock_client):
+        mock_client.orders.get_items = AsyncMock(side_effect=ValueError("a bug"))
+        with pytest.raises(ValueError, match="a bug"):
+            await server.get_order_items([1])
+
+    async def test_delivery_slots(self, mock_client):
+        mock_client.delivery.get_slots = AsyncMock(side_effect=_unreadable())
+        assert "unreadable" in (await server.get_next_delivery_slots())["error"]
+
+    async def test_overview_fails_only_that_section(self, mock_client):
+        _stub_overview(mock_client, get_slots=AsyncMock(side_effect=_unreadable()))
+
+        result = await server.get_account_overview()
+
+        assert "unreadable" in result["next_delivery_slot"]["error"]
+        assert result["cart"]["total_price"] == 0.0
+
+    async def test_cart_and_tracking(self, mock_client):
+        mock_client.cart.get_content = AsyncMock(side_effect=_unreadable())
+        assert "unreadable" in (await server.get_cart())["error"]
+
+        mock_client.orders.get_next_delivery = AsyncMock(side_effect=_unreadable())
+        assert "unreadable" in (await server.track_delivery())["error"]
+
+
+class TestPremiumMembership:
+    @pytest.mark.parametrize(
+        ("response", "expected"),
+        [
+            ({"data": {"user": {"premium": {"active": True}}}}, True),
+            ({"data": {"user": {"premium": {"active": False}}}}, False),
+            ({"data": {"user": {"premium": None}}}, False),
+            ({"data": {"user": {"id": 1}}}, None),
+            ({"data": {}}, None),
+            ({}, None),
+            (None, None),
+        ],
+    )
+    def test_read_from_the_login_response(self, response, expected):
+        assert server._premium_from_login(response) is expected
+
+    @pytest.mark.parametrize(
+        ("member", "expected_hour", "expected_premium"),
+        [
+            (True, 10, True),  # members get the earlier premium window
+            (False, 11, False),  # non-members cannot book it
+            (None, 11, False),  # unknown: a window open to everyone first
+        ],
+    )
+    async def test_next_delivery_slot_follows_membership(
+        self, mock_client, monkeypatch, member, expected_hour, expected_premium
+    ):
+        monkeypatch.setattr(server, "_premium_member", lambda client: member)
+        _stub_overview(
+            mock_client, get_slots=AsyncMock(return_value=[_slot(9, premium=True), _slot(10)])
+        )
+
+        result = await server.get_account_overview()
+
+        assert result["premium_member"] is member
+        slot = result["next_delivery_slot"]
+        assert slot["since"] == f"2026-12-14T{expected_hour}:00:00+01:00"
+        assert slot["premium"] is expected_premium
+
+    async def test_no_bookable_window_for_a_non_member(self, mock_client, monkeypatch):
+        monkeypatch.setattr(server, "_premium_member", lambda client: False)
+        _stub_overview(mock_client, get_slots=AsyncMock(return_value=[_slot(9, premium=True)]))
+
+        assert (await server.get_account_overview())["next_delivery_slot"] is None
+
+    async def test_delivery_slots_report_membership(self, mock_client, monkeypatch):
+        monkeypatch.setattr(server, "_premium_member", lambda client: True)
+        mock_client.delivery.get_slots = AsyncMock(return_value=[])
+
+        assert (await server.get_next_delivery_slots())["premium_member"] is True

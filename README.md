@@ -251,16 +251,23 @@ off with `ROHLIK_INCLUDE_IMAGES=false` to save tokens).
 ### ⬆️ Upgrading to 0.7.0
 
 Built on rohlik-api 0.6.0. Tool names are unchanged and two tools are new
-(`get_favourite_products`, `get_order_items`). Results that changed shape:
+(`get_favourite_products`, `get_order_items`). `get_favourite_products` reads
+only as many pages of favourites as its `limit` needs, so its `total` is `null`
+(with `has_more` true) unless the whole list was read. Results that changed
+shape:
 
 - **`get_next_delivery_slots`** returns compact typed windows instead of the
   shop's raw timeslot response: `{timezone, currency, total_matching, slots}`,
   each slot with `since`/`till` (shop's local time), `window`, `minutes`,
   `available`, `free_percent`, `price`, `premium`, `eco`, `reservable`. By
   default only bookable one-hour windows are listed; see its parameters.
-- **`get_account_overview`**: `next_delivery_slot` is now the soonest bookable
-  one-hour window in the same form (or `null`), not the raw timeslot response.
-  A window open to every customer is preferred over a members-only one.
+- **`get_account_overview`**: `next_delivery_slot` is now the soonest one-hour
+  window the account can book, in the same form (or `null`), not the raw
+  timeslot response. Members-only windows count only for premium members; the
+  new `premium_member` field (also in `get_next_delivery_slots`) says whether
+  the account has membership, read from the login response (`null` if unknown).
+- A shop answer that is not JSON (e.g. a maintenance page) is now an
+  `{"error": ...}` result in every tool instead of a failed tool call.
 - **`get_product_detail`** keeps the product's first picture as `image`.
 - Products, cart lines, recipes and ingredients gain an `image` URL (see
   `ROHLIK_INCLUDE_IMAGES`).

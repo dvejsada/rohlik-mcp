@@ -14,6 +14,7 @@ background reaper.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import os
@@ -38,6 +39,7 @@ from rohlik_api import (
     Cart,
     DeliverySlot,
     DeliveryTracking,
+    Endpoints,
     NextDelivery,
     ProductCard,
     RohlikAPI,
@@ -47,6 +49,7 @@ from rohlik_api import (
     cdn_url_for,
     image_url,
 )
+from rohlik_api.http_client import HTTP_ERRORS
 
 from .config import (
     PASSWORD_HEADER,
@@ -65,6 +68,25 @@ _LOGGER = logging.getLogger(__name__)
 
 # A tool result is anything JSON-serialisable that FastMCP can return.
 ToolResult = dict[str, Any] | list[Any] | str | None
+
+# rohlik-api decodes response bodies outside its own error handling, so a shop
+# answer that is not JSON (e.g. an HTML maintenance page served with status 200)
+# raises a decode error instead of RohlikAPIError. Both are the shop failing,
+# reported as an ``{"error": ...}`` result; any other exception is a bug and
+# still raises.
+_SHOP_ERRORS: tuple[type[Exception], ...] = (
+    RohlikAPIError,
+    json.JSONDecodeError,
+    UnicodeDecodeError,
+)
+
+
+def _shop_error(err: BaseException) -> dict[str, str]:
+    """The ``{"error": ...}`` result for one of :data:`_SHOP_ERRORS`."""
+    if isinstance(err, RohlikAPIError):
+        return {"error": str(err)}
+    return {"error": f"The shop sent an unreadable answer: {err}"}
+
 
 _MISSING_CREDENTIALS_MESSAGE = (
     "No shop login credentials were supplied. This server takes them per request, "
@@ -92,6 +114,27 @@ class _AccountClient:
     # entry above zero: closing a client logs its session out, which would fail
     # the requests still using it.
     in_flight: int = 0
+    # Whether the account has premium membership, read from the login response
+    # (``data.user.premium.active``); None until logged in or if not reported.
+    premium: bool | None = None
+
+
+def _premium_from_login(response: Any) -> bool | None:
+    """Read premium membership from a login response; None when it is not there.
+
+    An account without membership has ``premium`` null, which counts as False;
+    a response without a ``user`` or without the ``premium`` key says nothing.
+    """
+    data = response.get("data") if isinstance(response, dict) else None
+    user = data.get("user") if isinstance(data, dict) else None
+    if not isinstance(user, dict) or "premium" not in user:
+        return None
+    premium = user["premium"]
+    if premium is None:
+        return False
+    if isinstance(premium, dict):
+        return bool(premium.get("active", False))
+    return None
 
 
 # Cached clients in least-recently-used order, keyed by ``Credentials.cache_key``.
@@ -253,8 +296,8 @@ async def get_client() -> RohlikAPI:
     async with entry.lock:
         if not entry.client.is_logged_in:
             try:
-                await entry.client.login()
-            except RohlikAPIError as err:
+                entry.premium = _premium_from_login(await entry.client.login())
+            except _SHOP_ERRORS as err:
                 # Drop the entry so a corrected password is not shadowed by a
                 # cached client that can never log in.
                 async with _registry_lock:
@@ -265,6 +308,11 @@ async def get_client() -> RohlikAPI:
 
     entry.last_used = time.monotonic()
     return entry.client
+
+
+def _premium_member(client: RohlikAPI) -> bool | None:
+    """Whether ``client``'s account has premium membership, if known."""
+    return next((e.premium for e in _clients.values() if e.client is client), None)
 
 
 async def _reap_once(config: ServerConfig) -> int:
@@ -344,13 +392,13 @@ async def _call(coro: Awaitable[Any]) -> ToolResult:
     """Await a service coroutine and normalise its result for MCP.
 
     Converts dataclass models to dicts, turns ``None`` into a friendly message
-    and reports Rohlik API errors as a structured ``{"error": ...}`` payload
-    instead of raising.
+    and reports Rohlik API errors (and unreadable shop answers) as a structured
+    ``{"error": ...}`` payload instead of raising.
     """
     try:
         result: ToolResult = _serialize(await coro)
-    except RohlikAPIError as err:
-        return {"error": str(err)}
+    except _SHOP_ERRORS as err:
+        return _shop_error(err)
 
     if result is None:
         return "No data available (the request returned nothing or failed)."
@@ -373,7 +421,8 @@ async def _gather_by_id(ids: list[Any], fetch: Callable[[Any], Awaitable[Any]]) 
     ``fetch`` is an async callable taking a single ID. The lookups run
     concurrently — LLM round-trips are the expensive resource, individual API
     calls are not — so a batch costs one tool call regardless of size. Per-item
-    Rohlik API errors become an ``{"error": ...}`` value for that ID rather than
+    Rohlik API errors and unreadable shop answers become an ``{"error": ...}``
+    value for that ID rather than
     failing the whole batch; ``None`` results (not found / no data) are kept as
     ``null`` so callers can tell which IDs came back empty.
 
@@ -398,8 +447,8 @@ async def _gather_by_id(ids: list[Any], fetch: Callable[[Any], Awaitable[Any]]) 
     out: dict[str, Any] = {}
     for item_id, result in zip(unique_ids, results, strict=True):
         key = str(item_id)
-        if isinstance(result, RohlikAPIError):
-            out[key] = {"error": str(result)}
+        if isinstance(result, _SHOP_ERRORS):
+            out[key] = _shop_error(result)
         elif isinstance(result, BaseException):
             raise result
         else:
@@ -626,6 +675,62 @@ async def get_weekly_sales(size: int = 30) -> ToolResult:
 
 # The shop's own page size for favourites, and the most IDs one card request takes.
 _CARDS_CHUNK = 50
+# Most favourites pages read (50 x 40 = 2000 products), as rohlik-api caps it.
+_FAVOURITES_MAX_PAGES = 40
+# What reading one favourites page can raise: transport errors, unreadable JSON.
+_PAGE_ERRORS: tuple[type[Exception], ...] = (
+    *HTTP_ERRORS,
+    json.JSONDecodeError,
+    UnicodeDecodeError,
+)
+
+
+async def _favourite_ids(products: Any, limit: int) -> tuple[list[int], bool] | None:
+    """Read favourite product IDs page by page, stopping once ``limit`` are known.
+
+    rohlik-api's ``get_favourite_ids`` always reads every page; this reads only
+    as many as ``limit`` needs, through the same request (and the library's own
+    HTTP client, so re-login on an expired session still works). Sponsored
+    entries are skipped and duplicates dropped, as the library does.
+
+    Returns:
+        ``(ids, complete)``: ``complete`` is True when the whole list was read,
+        so ``len(ids)`` is the total. None when the first page fails.
+    """
+    http = getattr(products, "_http", None)
+    if http is None:  # the library's internals changed: read the full list
+        every: list[int] | None = await products.get_favourite_ids()
+        return None if every is None else (every, True)
+
+    ids: list[int] = []
+    seen: set[int] = set()
+    for page in range(_FAVOURITES_MAX_PAGES):
+        try:
+            url = Endpoints.favourite_products(page=page, size=_CARDS_CHUNK)
+            response = await http.get(url)
+            response.raise_for_status()
+            payload = response.json()
+        except _PAGE_ERRORS as err:
+            _LOGGER.warning("Error fetching favourite products (page %s): %s", page, err)
+            return (ids, False) if page else None
+        data = payload.get("data", payload) if isinstance(payload, dict) else None
+        if not isinstance(data, dict) or not isinstance(data.get("productIds"), list):
+            return (ids, False) if page else None
+        batch: list[Any] = data["productIds"]
+        ads = {
+            ad.get("productId")
+            for ad in data.get("interactiveProductCardAds") or []
+            if isinstance(ad, dict)
+        }
+        for pid in batch:
+            if isinstance(pid, int) and pid not in ads and pid not in seen:
+                seen.add(pid)
+                ids.append(pid)
+        if len(batch) < _CARDS_CHUNK:
+            return ids, True
+        if len(ids) > limit:
+            return ids, False  # enough, and known to have more
+    return ids, False
 
 
 @mcp.tool()
@@ -640,16 +745,19 @@ async def get_favourite_products(limit: int = 50) -> ToolResult:
     Args:
         limit: Maximum number of products to return (default 50).
 
-    Returns ``total`` (how many favourites the account has) and ``products``
-    (the first ``limit`` of them).
+    Returns ``products`` (the first ``limit`` favourites), ``has_more`` (whether
+    there are more than that) and ``total``: the number of favourites when the
+    whole list was read, else ``null`` (only as many pages as ``limit`` needs
+    are fetched; raise ``limit`` to get them all).
     """
     if limit < 1:
         return {"error": "Invalid limit: it must be at least 1."}
     products = (await get_client()).products
     try:
-        ids = await products.get_favourite_ids()
-        if ids is None:
+        found = await _favourite_ids(products, limit)
+        if found is None:
             return {"error": "Cannot fetch favourite products."}
+        ids, complete = found
         cards: list[ProductCard] = []
         wanted = ids[:limit]
         for start in range(0, len(wanted), _CARDS_CHUNK):
@@ -659,14 +767,13 @@ async def get_favourite_products(limit: int = 50) -> ToolResult:
             if chunk is None:
                 return {"error": "Cannot fetch the favourite products' details."}
             cards.extend(chunk)
-    except RohlikAPIError as err:
-        return {"error": str(err)}
-    except ValueError as err:
-        # get_cards parses the response outside the library's error handling,
-        # so a non-JSON answer (e.g. a maintenance page) raises ValueError.
-        _LOGGER.warning("Unreadable favourite products response: %r", err)
-        return {"error": f"The shop sent an unreadable answer for favourite products: {err}"}
-    return {"total": len(ids), "products": _serialize(cards)}
+    except _SHOP_ERRORS as err:
+        return _shop_error(err)
+    return {
+        "total": len(ids) if complete else None,
+        "has_more": len(ids) > limit or not complete,
+        "products": _serialize(cards),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -719,8 +826,8 @@ async def get_cart() -> ToolResult:
     shop = read_shop(get_config())
     try:
         cart = await client.cart.get_content()
-    except RohlikAPIError as err:
-        return {"error": str(err)}
+    except _SHOP_ERRORS as err:
+        return _shop_error(err)
     return _cart_fields(cart, shop)
 
 
@@ -808,7 +915,7 @@ async def remove_from_cart(cart_item_ids: list[str]) -> ToolResult:
         try:
             await client.cart.delete_item(cart_item_id)
             removed.append(cart_item_id)
-        except RohlikAPIError:
+        except _SHOP_ERRORS:
             failed.append(cart_item_id)
     return {"removed": removed, "failed": failed}
 
@@ -864,9 +971,9 @@ async def get_next_order() -> ToolResult:
     tz = _shop_tz(read_shop(get_config()))
     try:
         orders = await client.orders.get_upcoming()
-    except RohlikAPIError as err:
+    except _SHOP_ERRORS as err:
         # Reads return None on failure, but a failed re-login after a 401 raises.
-        return {"error": str(err)}
+        return _shop_error(err)
     if orders is None:
         return {"error": "Cannot fetch upcoming orders."}
     if not orders:
@@ -993,8 +1100,8 @@ async def track_delivery(order_id: int | None = None) -> ToolResult:
             return {"timezone": timezone_name, **_format_tracking(tracking, tz)}
 
         nxt = await orders.get_next_delivery()
-    except RohlikAPIError as err:
-        return {"error": str(err)}
+    except _SHOP_ERRORS as err:
+        return _shop_error(err)
 
     if nxt is None:
         return "There is no upcoming order to track."
@@ -1080,7 +1187,8 @@ async def get_next_delivery_slots(
     first. Each has ``since``/``till`` (shop's local time, see ``timezone``),
     the shop's ``window`` label, the delivery ``price`` (in ``currency``),
     ``free_percent`` capacity and flags: ``premium`` (members only), ``eco``
-    (bundled, often cheaper) and ``reservable``.
+    (bundled, often cheaper) and ``reservable``. ``premium_member`` says
+    whether this account can book the premium windows (``null`` if unknown).
 
     Args:
         date: Only windows on this day, as ``YYYY-MM-DD``. Omit for all days.
@@ -1106,8 +1214,8 @@ async def get_next_delivery_slots(
     tz = _shop_tz(shop)
     try:
         slots = await client.delivery.get_slots()
-    except RohlikAPIError as err:
-        return {"error": str(err)}
+    except _SHOP_ERRORS as err:
+        return _shop_error(err)
     if slots is None:
         return {"error": "Cannot fetch delivery slots (is a delivery address saved?)."}
     selected = [
@@ -1120,6 +1228,7 @@ async def get_next_delivery_slots(
     return {
         "timezone": shop.timezone,
         "currency": shop.currency,
+        "premium_member": _premium_member(client),
         "total_matching": len(selected),
         "slots": [_format_slot(slot, tz) for slot in selected[:limit]],
     }
@@ -1166,9 +1275,10 @@ async def get_account_overview() -> ToolResult:
     it; ``null`` with no upcoming order), the last order, the cart (with
     ``remaining_to_minimum``), premium profile, reusable-bags info, account
     announcements, the reserved timeslot and the ``next_delivery_slot`` (the
-    soonest bookable one-hour window open to every customer, else the soonest
-    members-only one, as ``get_next_delivery_slots`` gives it; ``null`` when
-    none is free) in a single call. The full delivered-order history is excluded — use
+    soonest one-hour window this account can book, as ``get_next_delivery_slots``
+    gives it; ``null`` when none is free) in a single call. ``premium_member``
+    says whether the account has premium membership (``null`` if unknown).
+    The full delivered-order history is excluded — use
     ``get_delivered_orders`` for that. Prefer the specific tools when only one
     piece of information is needed.
     """
@@ -1196,10 +1306,12 @@ async def get_account_overview() -> ToolResult:
             "timezone": shop.timezone,
         }
     }
+    premium = _premium_member(client)
+    out["premium_member"] = premium
     upcoming: list[UpcomingOrder] | None = None
     for name, result in zip(names, results, strict=True):
-        if isinstance(result, RohlikAPIError):
-            out[name] = {"error": str(result)}
+        if isinstance(result, _SHOP_ERRORS):
+            out[name] = _shop_error(result)
         elif isinstance(result, BaseException):
             raise result
         elif name == "upcoming_orders" and result is None:
@@ -1210,7 +1322,7 @@ async def get_account_overview() -> ToolResult:
         elif name == "cart":
             out[name] = _cart_fields(result, shop)
         elif name == "next_delivery_slot":
-            out[name] = _first_free_slot(result, tz)
+            out[name] = _first_free_slot(result, tz, premium)
         else:
             out[name] = _serialize(result, tz)
 
@@ -1221,17 +1333,27 @@ async def get_account_overview() -> ToolResult:
     return out
 
 
-def _first_free_slot(slots: list[DeliverySlot] | None, tz: tzinfo) -> dict[str, Any] | None:
-    """The soonest bookable one-hour window of ``slots`` (sorted by the library).
+def _first_free_slot(
+    slots: list[DeliverySlot] | None, tz: tzinfo, premium_member: bool | None
+) -> dict[str, Any] | None:
+    """The soonest free one-hour window of ``slots`` this account can book.
 
-    A window open to every customer is preferred: a members-only (``premium``)
-    one may not be bookable for this account. A premium window is returned
-    only when no other is free, and says so in its ``premium`` flag.
+    ``slots`` is sorted by the library. Members-only (``premium``) windows count
+    for a premium member and are skipped for an account without membership.
+    When membership is unknown, a window open to everyone is preferred and a
+    premium one is returned only when no other is free (its ``premium`` flag
+    says so).
     """
     if slots is None:
         return {"error": "Cannot fetch delivery slots."}
     free = [s for s in slots if s.available and not _is_quarter_hour(s)]
-    first = next((s for s in free if not s.premium), None) or next(iter(free), None)
+    regular = next((s for s in free if not s.premium), None)
+    if premium_member:
+        first = next(iter(free), None)
+    elif premium_member is False:
+        first = regular
+    else:
+        first = regular or next(iter(free), None)
     return _format_slot(first, tz) if first is not None else None
 
 
@@ -1248,8 +1370,8 @@ async def _next_delivery_for(
     order = upcoming[0]
     try:
         tracking = await client.orders.get_delivery_tracking(order.id, raise_on_error=True)
-    except RohlikAPIError as err:
-        return {"error": str(err)}
+    except _SHOP_ERRORS as err:
+        return _shop_error(err)
     try:
         nxt = NextDelivery.resolve(order, tracking)
     except ValueError as err:
