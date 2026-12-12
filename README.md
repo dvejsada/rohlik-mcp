@@ -34,6 +34,10 @@ Once it's connected, talk to your assistant naturally:
 
 > *"Show me the nutrition and allergens for this product."*
 
+> *"Put my usual favourites in the cart, the same amounts as last time."*
+
+> *"When can you deliver on Saturday, and how much is the delivery?"*
+
 ---
 
 ## 🚀 Quick start (Docker)
@@ -177,11 +181,15 @@ do.
 
 ## 🧰 What it can do
 
-**28 tools**, grouped by what they touch. Lookups that take an ID accept a
+**30 tools**, grouped by what they touch. Lookups that take an ID accept a
 **list** of IDs and run in one call — fewer round-trips, same result. Most by-ID
 lookups return a map of **ID → result** (the IDs are JSON object keys, so always
 strings, e.g. `"123"`; an ID is `null` when nothing was found for it). The
 exception is `get_product_cards`, which returns a **list** of product cards.
+
+Products, cart lines, order lines and recipes carry an **`image`** URL to the
+shop's picture, which chat clients that render Markdown can show inline (turn it
+off with `ROHLIK_INCLUDE_IMAGES=false` to save tokens).
 
 ### 🥑 Products
 | Tool | What it does |
@@ -193,6 +201,7 @@ exception is `get_product_cards`, which returns a **list** of product cards.
 | `get_product_detail` | Trimmed product detail (one or more products) |
 | `get_product_categories` | Category breadcrumb (one or more products) |
 | `get_weekly_sales` | This week's deals ("Akce týdne"), enriched |
+| `get_favourite_products` | Your favourite products ("Oblíbené") with price, stock and picture |
 
 ### 🛒 Cart
 | Tool | What it does |
@@ -211,17 +220,18 @@ exception is `get_product_cards`, which returns a **list** of product cards.
 ### 📦 Orders
 | Tool | What it does |
 | ---- | ------------ |
-| `get_next_order` | Your upcoming orders, soonest first: slot, total, item count (compact; use `get_order_detail` for line items) |
+| `get_next_order` | Your upcoming orders, soonest first: slot, total, item count (compact; use `get_order_items` for line items) |
 | `get_last_order` | Your most recent delivered order |
 | `get_delivered_orders` | Your order history |
-| `get_order_detail` | Full detail of one or more orders by ID |
+| `get_order_items` | Compact line items of one or more orders (product ID, name, quantity, prices, picture) — ready to reorder with `add_to_cart` |
+| `get_order_detail` | Full raw detail of one or more orders by ID |
 
 ### 🚚 Delivery
 | Tool | What it does |
 | ---- | ------------ |
 | `get_delivery_info` | First-delivery information |
 | `get_delivery_addresses` | Saved delivery addresses |
-| `get_next_delivery_slots` | Next available delivery slots |
+| `get_next_delivery_slots` | Bookable delivery windows, soonest first, in the shop's local time, with price and capacity; filter by day, include booked-out or 15-minute windows |
 | `get_timeslot_reservation` | Your currently reserved slot |
 | `track_delivery` | Live tracking: status, courier ETA, stops before yours, courier distance and first name (times in the shop's timezone; coordinates are never returned) |
 | `get_delivery_announcements` | Delivery announcements incl. the live delivery-time ETA |
@@ -237,6 +247,30 @@ exception is `get_product_cards`, which returns a **list** of product cards.
 
 > ⚠️ **`add_to_cart` and `remove_from_cart` change your real shop cart.**
 > Everything else is read-only.
+
+### ⬆️ Upgrading to 0.7.0
+
+Built on rohlik-api 0.6.0. Tool names are unchanged and two tools are new
+(`get_favourite_products`, `get_order_items`). `get_favourite_products` reads
+only as many pages of favourites as its `limit` needs, so its `total` is `null`
+(with `has_more` true) unless the whole list was read. Results that changed
+shape:
+
+- **`get_next_delivery_slots`** returns compact typed windows instead of the
+  shop's raw timeslot response: `{timezone, currency, total_matching, slots}`,
+  each slot with `since`/`till` (shop's local time), `window`, `minutes`,
+  `available`, `free_percent`, `price`, `premium`, `eco`, `reservable`. By
+  default only bookable one-hour windows are listed; see its parameters.
+- **`get_account_overview`**: `next_delivery_slot` is now the soonest one-hour
+  window the account can book, in the same form (or `null`), not the raw
+  timeslot response. Members-only windows count only for premium members; the
+  new `premium_member` field (also in `get_next_delivery_slots`) says whether
+  the account has membership, read from the login response (`null` if unknown).
+- A shop answer that is not JSON (e.g. a maintenance page) is now an
+  `{"error": ...}` result in every tool instead of a failed tool call.
+- **`get_product_detail`** keeps the product's first picture as `image`.
+- Products, cart lines, recipes and ingredients gain an `image` URL (see
+  `ROHLIK_INCLUDE_IMAGES`).
 
 ### ⬆️ Upgrading to 0.6.0
 
@@ -273,13 +307,14 @@ variables:
 | -------- | ------- | ----------- |
 | `ROHLIK_MCP_AUTH_TOKEN` | — | Bearer token clients must present; auth is disabled when unset |
 | `ROHLIK_SITE` | `cz` | Default shop when a request has no `X-Rohlik-Site` header: `cz`, `de`, `at`, `hu` or `ro`. An unknown code stops the server at startup |
-| `ROHLIK_BASE_URL` | — | Advanced: sends every request to this URL (e.g. a proxy) instead of the shop's own. The server then serves only its `ROHLIK_SITE` shop, and a request asking for another is refused. A shop's own address (e.g. `https://www.knuspr.de`, the old way to pick a shop) is read as `ROHLIK_SITE` for that shop instead, with no pin |
+| `ROHLIK_BASE_URL` | — | Advanced: sends every request to this URL (e.g. a proxy) instead of the shop's own. The server then serves only its `ROHLIK_SITE` shop, and a request asking for another is refused. A shop's own address (e.g. `https://www.knuspr.de`, the old way to pick a shop) is read as `ROHLIK_SITE` for that shop instead, with no pin. Image links are derived from this URL too (`www.` becomes `cdn.`), as rohlik-api does |
 | `ROHLIK_TIMEOUT` | `30` | Request timeout (seconds) |
 | `ROHLIK_MCP_HOST` | `0.0.0.0` | HTTP bind host |
 | `ROHLIK_MCP_PORT` | `8000` | HTTP bind port |
 | `ROHLIK_MCP_PATH` | `/mcp/` | HTTP endpoint path |
 | `ROHLIK_CLIENT_TTL` | `900` | Seconds an unused account session is kept before logging out (min 60) |
 | `ROHLIK_MAX_CLIENTS` | `50` | Most account sessions held at once; the least recently used is dropped first |
+| `ROHLIK_INCLUDE_IMAGES` | `true` | Return product/recipe `image` URLs in tool results; `false` leaves them out to save tokens. Anything other than true/false (`1`/`0`, `yes`/`no`, `on`/`off`) stops the server at startup |
 
 ---
 

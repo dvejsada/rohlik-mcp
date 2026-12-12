@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from rohlik_api import SITES, Site
 
@@ -21,6 +21,7 @@ DEFAULT_PORT = 8000
 DEFAULT_PATH = "/mcp/"
 DEFAULT_CLIENT_TTL = 900.0  # 15 min, matching LibreChat's idle disconnect
 DEFAULT_MAX_CLIENTS = 50
+DEFAULT_INCLUDE_IMAGES = True
 
 # A client in use is never reaped regardless of this value - the registry tracks
 # that exactly - so this floor is only here to stop a pathologically small TTL
@@ -53,6 +54,27 @@ def _lookup_site(code: str, source: str) -> Site:
     if site is None:
         raise InvalidSiteError(f"Unknown shop {code!r} in {source}; use one of: {_SITE_CODES}.")
     return site
+
+
+_TRUE = frozenset({"1", "true", "yes", "on"})
+_FALSE = frozenset({"0", "false", "no", "off"})
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    """Read a boolean environment variable; empty or unset gives ``default``.
+
+    Raises:
+        ValueError: If the value is not one of the usual true/false spellings,
+            so a typo fails at startup instead of silently picking a side.
+    """
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in _TRUE:
+        return True
+    if raw in _FALSE:
+        return False
+    raise ValueError(f"{name} must be true or false, not {raw!r}.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +116,8 @@ class ServerConfig:
     path: str = DEFAULT_PATH
     client_ttl: float = DEFAULT_CLIENT_TTL
     max_clients: int = DEFAULT_MAX_CLIENTS
+    # Whether tool results carry product/recipe image URLs (``image`` fields).
+    include_images: bool = DEFAULT_INCLUDE_IMAGES
 
     @classmethod
     def from_env(cls) -> ServerConfig:
@@ -112,12 +136,15 @@ class ServerConfig:
             ROHLIK_CLIENT_TTL   (seconds an idle account client is kept, default 900,
                                  floored at 60)
             ROHLIK_MAX_CLIENTS  (max cached account clients, default 50)
+            ROHLIK_INCLUDE_IMAGES (true/false: return image URLs of products
+                                 and recipes, default true)
 
         Note there are no credential variables: credentials arrive per request.
 
         Raises:
             InvalidSiteError: If ``ROHLIK_SITE`` is not a known shop code, or
                 ``ROHLIK_BASE_URL`` is another shop's own URL.
+            ValueError: If a numeric or boolean variable cannot be parsed.
         """
         # Empty counts as unset, so a blank line in an env file is harmless.
         site_code = os.environ.get("ROHLIK_SITE", "").strip()
@@ -145,6 +172,7 @@ class ServerConfig:
             path=os.environ.get("ROHLIK_MCP_PATH", DEFAULT_PATH),
             client_ttl=max(ttl, MIN_CLIENT_TTL),
             max_clients=max(1, int(os.environ.get("ROHLIK_MAX_CLIENTS", str(DEFAULT_MAX_CLIENTS)))),
+            include_images=_env_bool("ROHLIK_INCLUDE_IMAGES", DEFAULT_INCLUDE_IMAGES),
         )
 
 
@@ -176,10 +204,6 @@ def resolve_shop(config: ServerConfig, requested: str | None) -> Site:
             f"This server is pinned to {config.base_url_override} by ROHLIK_BASE_URL, "
             f"so it cannot serve {site.name}; remove the {SITE_HEADER} header."
         )
-    return Site(
-        code=site.code,
-        name=site.name,
-        base_url=config.base_url_override,
-        currency=site.currency,
-        timezone=site.timezone,
-    )
+    # ``replace`` keeps every other field (currency, timezone, image CDN), so a
+    # field added to ``Site`` later is carried over too.
+    return replace(site, base_url=config.base_url_override)
