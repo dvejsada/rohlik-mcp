@@ -22,7 +22,7 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass, field, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass
 from datetime import datetime, tzinfo
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, TypeGuard
@@ -36,12 +36,16 @@ from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools import ToolResult as FastMCPToolResult
 from rohlik_api import (
     Cart,
+    DeliverySlot,
     DeliveryTracking,
     NextDelivery,
+    ProductCard,
     RohlikAPI,
     RohlikAPIError,
     Site,
     UpcomingOrder,
+    cdn_url_for,
+    image_url,
 )
 
 from .config import (
@@ -301,7 +305,12 @@ async def _close_all_clients() -> None:
         await asyncio.gather(*list(_pending_closes), return_exceptions=True)
 
 
-def _serialize(obj: Any, tz: tzinfo | None = None) -> Any:
+# Name of the image-URL field on the typed models (products, cart lines, order
+# lines, recipes, ingredients), dropped when ROHLIK_INCLUDE_IMAGES is off.
+_IMAGE_FIELD = "image"
+
+
+def _serialize(obj: Any, tz: tzinfo | None = None, *, images: bool | None = None) -> Any:
     """Recursively convert API results into JSON-serialisable structures.
 
     Dataclass models become dicts, and every ``datetime`` at any depth becomes
@@ -309,15 +318,25 @@ def _serialize(obj: Any, tz: tzinfo | None = None) -> Any:
     timezone-aware). With ``tz``, each is first converted to that timezone, so
     one result never mixes UTC and local times. Timestamps inside raw API
     payloads are strings already and pass through in the shop's own format.
+
+    ``images`` says whether the typed models keep their ``image`` URL; by
+    default it follows ``ROHLIK_INCLUDE_IMAGES``. Raw API payloads (plain
+    dicts) are passed through untouched either way.
     """
+    if images is None:
+        images = get_config().include_images
     if is_dataclass(obj) and not isinstance(obj, type):
-        obj = asdict(obj)
+        return {
+            f.name: _serialize(getattr(obj, f.name), tz, images=images)
+            for f in fields(obj)
+            if images or f.name != _IMAGE_FIELD
+        }
     if isinstance(obj, datetime):
         return (obj.astimezone(tz) if tz is not None else obj).isoformat()
     if isinstance(obj, dict):
-        return {key: _serialize(value, tz) for key, value in obj.items()}
+        return {key: _serialize(value, tz, images=images) for key, value in obj.items()}
     if isinstance(obj, list | tuple):
-        return [_serialize(item, tz) for item in obj]
+        return [_serialize(item, tz, images=images) for item in obj]
     return obj
 
 
@@ -338,9 +357,9 @@ async def _call(coro: Awaitable[Any]) -> ToolResult:
     return result
 
 
-def _serialize_fields(fields: dict[str, Any], tz: tzinfo | None = None) -> dict[str, Any]:
+def _serialize_fields(values: dict[str, Any], tz: tzinfo | None = None) -> dict[str, Any]:
     """Serialise each value of a dict built by a tool (see :func:`_serialize`)."""
-    return {key: _serialize(value, tz) for key, value in fields.items()}
+    return {key: _serialize(value, tz) for key, value in values.items()}
 
 
 # Cap on simultaneous in-flight requests per bulk lookup, so a large ID list
@@ -413,9 +432,33 @@ _DETAIL_DROP_KEYS = frozenset(
 )
 
 
-def _trim_product_detail(raw: dict[str, Any]) -> dict[str, Any]:
-    """Drop bulky display-only keys from a raw product-detail payload."""
-    return {key: value for key, value in raw.items() if key not in _DETAIL_DROP_KEYS}
+def _trim_product_detail(raw: dict[str, Any], cdn_url: str | None = None) -> dict[str, Any]:
+    """Drop bulky display-only keys from a raw product-detail payload.
+
+    With ``cdn_url`` (the shop's image CDN), the first picture is kept as one
+    full ``image`` URL in place of the dropped gallery.
+    """
+    trimmed = {key: value for key, value in raw.items() if key not in _DETAIL_DROP_KEYS}
+    if cdn_url is not None:
+        trimmed[_IMAGE_FIELD] = _first_image(raw, cdn_url)
+    return trimmed
+
+
+def _first_image(raw: dict[str, Any], cdn_url: str) -> str | None:
+    """Full URL of a product detail's first picture (``images``, else ``imgPath``)."""
+    images = raw.get("images")
+    candidates = [*(images if isinstance(images, list) else []), raw.get("imgPath")]
+    for candidate in candidates:
+        if isinstance(candidate, dict):  # some payloads wrap the path
+            candidate = candidate.get("path")
+        if url := image_url(candidate, cdn_url):
+            return url
+    return None
+
+
+def _shop_cdn(shop: Site) -> str:
+    """The shop's image CDN, derived from its URL when ``Site`` names none."""
+    return shop.cdn_url or cdn_url_for(shop.base_url)
 
 
 @asynccontextmanager
@@ -459,7 +502,12 @@ mcp = FastMCP(
         "Gurkerl.at, Kifli.hu, Sezamo.ro): search products and recipes, inspect "
         "prices/composition, manage the shopping cart and read orders and delivery "
         "information for the authenticated account. Each user's account is on one "
-        "shop; prices are in that shop's currency (see get_account_overview)."
+        "shop; prices are in that shop's currency (see get_account_overview). "
+        "Product, cart, order-line and recipe results may carry an `image` URL; "
+        "where the chat can render Markdown, show it as ![name](image) when a "
+        "picture helps. Typical flows: get_favourite_products or "
+        "get_order_items (the last order's lines) -> add_to_cart to reorder; "
+        "get_next_delivery_slots to tell the user when delivery is possible."
     ),
     lifespan=_lifespan,
     auth=_build_auth(),
@@ -529,8 +577,9 @@ async def get_product_ai_summary(product_ids: list[int]) -> ToolResult:
 async def get_product_detail(product_ids: list[int]) -> ToolResult:
     """Get the detail (name, description, attributes, etc.) for one or more products.
 
-    Bulky display-only fields (images, badges, marketing blocks) are stripped to
-    keep the response compact. Use ``get_product_cards`` for price/stock only.
+    Bulky display-only fields (image gallery, badges, marketing blocks) are
+    stripped to keep the response compact; the first picture is kept as one
+    ``image`` URL. Use ``get_product_cards`` for price/stock only.
 
     Args:
         product_ids: The product IDs to look up.
@@ -538,10 +587,12 @@ async def get_product_detail(product_ids: list[int]) -> ToolResult:
     Returns a map of product ID to its (trimmed) detail (``null`` when unavailable).
     """
     products = (await get_client()).products
+    config = get_config()
+    cdn_url = _shop_cdn(read_shop(config)) if config.include_images else None
 
     async def _fetch(product_id: int) -> Any:
         raw = await products.get_detail(product_id)
-        return _trim_product_detail(raw) if isinstance(raw, dict) else raw
+        return _trim_product_detail(raw, cdn_url) if isinstance(raw, dict) else raw
 
     return await _gather_by_id(product_ids, _fetch)
 
@@ -566,6 +617,46 @@ async def get_weekly_sales(size: int = 30) -> ToolResult:
         size: Maximum number of products to return (default 30).
     """
     return await _call((await get_client()).products.get_week_sales(size=size))
+
+
+# The shop's own page size for favourites, and the most IDs one card request takes.
+_CARDS_CHUNK = 50
+
+
+@mcp.tool()
+async def get_favourite_products(limit: int = 50) -> ToolResult:
+    """Get the products the user marked as favourite ("Oblíbené"): name, amount,
+    price (incl. any sale), price-per-unit, stock status and picture.
+
+    The list is in the shop's own order; sponsored entries are left out. Use it
+    for "my usual items" or to reorder staples with ``add_to_cart``. To search
+    *within* favourites by name, use ``search_products`` with ``favourite``.
+
+    Args:
+        limit: Maximum number of products to return (default 50).
+
+    Returns ``total`` (how many favourites the account has) and ``products``
+    (the first ``limit`` of them).
+    """
+    if limit < 1:
+        return {"error": "Invalid limit: it must be at least 1."}
+    products = (await get_client()).products
+    try:
+        ids = await products.get_favourite_ids()
+        if ids is None:
+            return {"error": "Cannot fetch favourite products."}
+        cards: list[ProductCard] = []
+        wanted = ids[:limit]
+        for start in range(0, len(wanted), _CARDS_CHUNK):
+            chunk = await products.get_cards(
+                wanted[start : start + _CARDS_CHUNK], category_type="favorite"
+            )
+            if chunk is None:
+                return {"error": "Cannot fetch the favourite products' details."}
+            cards.extend(chunk)
+    except RohlikAPIError as err:
+        return {"error": str(err)}
+    return {"total": len(ids), "products": _serialize(cards)}
 
 
 # ---------------------------------------------------------------------------
@@ -606,7 +697,7 @@ def _is_number(value: object) -> TypeGuard[float]:
 
 @mcp.tool()
 async def get_cart() -> ToolResult:
-    """Get the current shopping cart: items, total price and currency.
+    """Get the current shopping cart: items (with picture), total price and currency.
 
     Also returns the shop's ``minimum_order_price`` and ``remaining_to_minimum``,
     the amount still needed before an order can be placed (``0`` once reached,
@@ -802,6 +893,25 @@ async def get_order_detail(order_ids: list[int]) -> ToolResult:
     return await _gather_by_id(order_ids, (await get_client()).orders.get_detail)
 
 
+@mcp.tool()
+async def get_order_items(order_ids: list[int]) -> ToolResult:
+    """Get the line items of one or more orders (upcoming or delivered), compactly.
+
+    Each line has the product ``id``, ``name``, ``quantity``, line ``price``,
+    ``unit_price``, ``textual_amount`` (e.g. "1 l"), ``currency`` and picture.
+    Prefer this over ``get_order_detail`` when only the products matter, e.g.
+    to reorder: pass ``{"product_id": id, "quantity": quantity}`` per line to
+    ``add_to_cart``.
+
+    Args:
+        order_ids: The order IDs to look up (from ``get_next_order``,
+            ``get_last_order`` or ``get_delivered_orders``).
+
+    Returns a map of order ID to its items (``null`` when the order is not found).
+    """
+    return await _gather_by_id(order_ids, (await get_client()).orders.get_items)
+
+
 def _format_tracking(tracking: DeliveryTracking, tz: tzinfo) -> dict[str, Any]:
     """Flatten a ``DeliveryTracking`` model into a compact, JSON-ready dict.
 
@@ -919,10 +1029,88 @@ async def get_delivery_addresses() -> ToolResult:
     return await _call((await get_client()).delivery.get_addresses())
 
 
+def _format_slot(slot: DeliverySlot, tz: tzinfo) -> dict[str, Any]:
+    """Flatten a ``DeliverySlot`` into a compact dict, times in the shop's ``tz``."""
+    return _serialize_fields(
+        {
+            "id": slot.id,
+            "date": slot.date,
+            "day_label": slot.day_label,
+            "since": slot.since,
+            "till": slot.till,
+            "window": slot.window,
+            "minutes": slot.minutes,
+            "available": slot.available,
+            "free_percent": slot.free_percent,
+            "capacity_message": slot.capacity_message,
+            "price": slot.price,
+            "premium": slot.premium,
+            "eco": slot.eco,
+            "reservable": slot.reservable,
+        },
+        tz,
+    )
+
+
+def _is_quarter_hour(slot: DeliverySlot) -> bool:
+    """Whether ``slot`` is one of the 15-minute (``ON_TIME``) windows."""
+    return slot.minutes == 15
+
+
 @mcp.tool()
-async def get_next_delivery_slots() -> ToolResult:
-    """Get the next available delivery slots."""
-    return await _call((await get_client()).delivery.get_next_slots())
+async def get_next_delivery_slots(
+    date: str | None = None,
+    only_available: bool = True,
+    include_15_minute: bool = False,
+    limit: int = 30,
+) -> ToolResult:
+    """Get the delivery windows of the coming days for the account's address.
+
+    By default lists the one-hour windows that can still be booked, soonest
+    first. Each has ``since``/``till`` (shop's local time, see ``timezone``),
+    the shop's ``window`` label, the delivery ``price`` (in ``currency``),
+    ``free_percent`` capacity and flags: ``premium`` (members only), ``eco``
+    (bundled, often cheaper) and ``reservable``.
+
+    Args:
+        date: Only windows on this day, as ``YYYY-MM-DD``. Omit for all days.
+        only_available: Leave out fully booked windows (default true).
+        include_15_minute: Also list the 15-minute windows the shop offers
+            (mostly premium); off by default as there are four per hour.
+        limit: Maximum number of windows to return (default 30).
+
+    ``total_matching`` counts every window that passed the filters, so a value
+    above the number returned means ``limit`` cut the list short.
+    """
+    if date is not None:
+        try:
+            datetime.strptime(date, "%Y-%m-%d")
+        except ValueError:
+            return {"error": f"Invalid date {date!r}: use YYYY-MM-DD."}
+    if limit < 1:
+        return {"error": "Invalid limit: it must be at least 1."}
+    client = await get_client()
+    shop = read_shop(get_config())
+    tz = _shop_tz(shop)
+    try:
+        slots = await client.delivery.get_slots()
+    except RohlikAPIError as err:
+        return {"error": str(err)}
+    if slots is None:
+        return {"error": "Cannot fetch delivery slots (is a delivery address saved?)."}
+    selected = [
+        slot
+        for slot in slots
+        if (include_15_minute or not _is_quarter_hour(slot))
+        and (not only_available or slot.available)
+        and (date is None or slot.date == date)
+    ]
+    return {
+        "timezone": shop.timezone,
+        "currency": shop.currency,
+        "total_matching": len(selected),
+        "slots": [_format_slot(slot, tz) for slot in selected[:limit]],
+    }
 
 
 @mcp.tool()
@@ -965,8 +1153,9 @@ async def get_account_overview() -> ToolResult:
     soonest order's live status and resolved ETA, as ``track_delivery`` gives
     it; ``null`` with no upcoming order), the last order, the cart (with
     ``remaining_to_minimum``), premium profile, reusable-bags info, account
-    announcements, the reserved timeslot and the next available delivery slot
-    in a single call. The full delivered-order history is excluded — use
+    announcements, the reserved timeslot and the ``next_delivery_slot`` (the
+    soonest bookable one-hour window, as ``get_next_delivery_slots`` gives it;
+    ``null`` when none is free) in a single call. The full delivered-order history is excluded — use
     ``get_delivered_orders`` for that. Prefer the specific tools when only one
     piece of information is needed.
     """
@@ -982,7 +1171,7 @@ async def get_account_overview() -> ToolResult:
         ("bags", client.account.get_bags_info()),
         ("announcements", client.account.get_announcements()),
         ("timeslot", client.delivery.get_timeslot_reservation()),
-        ("next_delivery_slot", client.delivery.get_next_slots()),
+        ("next_delivery_slot", client.delivery.get_slots()),
     ]
     names = [name for name, _ in sections]
     results = await asyncio.gather(*(coro for _, coro in sections), return_exceptions=True)
@@ -1007,6 +1196,8 @@ async def get_account_overview() -> ToolResult:
             out[name] = _serialize(result, tz)
         elif name == "cart":
             out[name] = _cart_fields(result, shop)
+        elif name == "next_delivery_slot":
+            out[name] = _first_free_slot(result, tz)
         else:
             out[name] = _serialize(result, tz)
 
@@ -1015,6 +1206,15 @@ async def get_account_overview() -> ToolResult:
     else:
         out["next_delivery"] = await _next_delivery_for(client, upcoming, tz, shop.timezone)
     return out
+
+
+def _first_free_slot(slots: list[DeliverySlot] | None, tz: tzinfo) -> dict[str, Any] | None:
+    """The soonest bookable one-hour window of ``slots`` (sorted by the library)."""
+    if slots is None:
+        return {"error": "Cannot fetch delivery slots."}
+    free = (s for s in slots if s.available and not _is_quarter_hour(s))
+    first = next(free, None)
+    return _format_slot(first, tz) if first is not None else None
 
 
 async def _next_delivery_for(

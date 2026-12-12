@@ -5,7 +5,7 @@ access or credentials are required.
 """
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -14,8 +14,10 @@ from rohlik_api import (
     APIRequestFailedError,
     Cart,
     CartItem,
+    DeliverySlot,
     DeliveryTracking,
     NextDelivery,
+    OrderItem,
     ProductCard,
     ProductComposition,
     UpcomingOrder,
@@ -29,6 +31,7 @@ def clean_config(monkeypatch):
     """Read the shop settings from a clean environment, not the developer's shell."""
     monkeypatch.delenv("ROHLIK_SITE", raising=False)
     monkeypatch.delenv("ROHLIK_BASE_URL", raising=False)
+    monkeypatch.delenv("ROHLIK_INCLUDE_IMAGES", raising=False)
     server.get_config.cache_clear()
     yield
     server.get_config.cache_clear()
@@ -84,7 +87,28 @@ class TestSerialize:
             "category_name": "",
             "brand": "",
             "currency": "",
+            "image": None,
         }
+
+    def test_images_can_be_left_out_at_any_depth(self):
+        item = CartItem("1", "f1", "Milk", 1, 10.0, image="https://cdn.rohlik.cz/m.jpg")
+        cart = Cart(total_price=10.0, total_items=1, can_make_order=True, products=[item])
+
+        result = server._serialize({"cart": cart}, images=False)
+
+        assert "image" not in result["cart"]["products"][0]
+        assert result["cart"]["products"][0]["name"] == "Milk"
+        # Raw payloads are the shop's own and pass through untouched.
+        assert server._serialize({"image": "x"}, images=False) == {"image": "x"}
+
+    def test_images_follow_the_server_setting(self, monkeypatch):
+        item = CartItem("1", "f1", "Milk", 1, 10.0, image="https://cdn.rohlik.cz/m.jpg")
+        assert server._serialize(item)["image"] == "https://cdn.rohlik.cz/m.jpg"
+
+        monkeypatch.setenv("ROHLIK_INCLUDE_IMAGES", "false")
+        server.get_config.cache_clear()
+
+        assert "image" not in server._serialize(item)
 
     def test_list_of_dataclasses(self):
         items = [CartItem("1", "f1", "Milk", 1, 10.0)]
@@ -108,11 +132,43 @@ class TestProductTools:
 
     async def test_get_product_detail_bulk_trims_noise(self, mock_client):
         mock_client.products.get_detail = AsyncMock(
-            return_value={"id": 123, "name": "Milk", "images": ["a", "b"], "badges": ["x"]}
+            return_value={
+                "id": 123,
+                "name": "Milk",
+                "images": ["/images/grocery/products/123/a.jpg", "b"],
+                "badges": ["x"],
+            }
         )
         result = await server.get_product_detail([123])
-        assert result == {"123": {"id": 123, "name": "Milk"}}
+        assert result == {
+            "123": {
+                "id": 123,
+                "name": "Milk",
+                "image": "https://cdn.rohlik.cz/images/grocery/products/123/a.jpg",
+            }
+        }
         mock_client.products.get_detail.assert_awaited_once_with(123)
+
+    async def test_get_product_detail_image_uses_the_shops_cdn(self, mock_client, monkeypatch):
+        monkeypatch.setattr(server, "get_http_headers", lambda: {"x-rohlik-site": "at"})
+        mock_client.products.get_detail = AsyncMock(
+            return_value={"id": 1, "imgPath": "/images/grocery/products/1/1.jpg"}
+        )
+        result = await server.get_product_detail([1])
+        assert result["1"]["image"] == "https://cdn.gurkerl.at/images/grocery/products/1/1.jpg"
+        assert "imgPath" not in result["1"]
+
+    async def test_get_product_detail_without_images(self, mock_client, monkeypatch):
+        monkeypatch.setenv("ROHLIK_INCLUDE_IMAGES", "false")
+        server.get_config.cache_clear()
+        mock_client.products.get_detail = AsyncMock(
+            return_value={"id": 1, "name": "Milk", "images": ["/a.jpg"]}
+        )
+        assert await server.get_product_detail([1]) == {"1": {"id": 1, "name": "Milk"}}
+
+    async def test_get_product_detail_without_a_picture(self, mock_client):
+        mock_client.products.get_detail = AsyncMock(return_value={"id": 1, "images": []})
+        assert (await server.get_product_detail([1]))["1"]["image"] is None
 
     async def test_get_product_detail_missing_is_null(self, mock_client):
         mock_client.products.get_detail = AsyncMock(return_value=None)
@@ -185,6 +241,76 @@ class TestProductTools:
         result = await server.get_weekly_sales(size=10)
         assert result[0]["name"] == "Cheese"
         mock_client.products.get_week_sales.assert_awaited_once_with(size=10)
+
+
+def _card(pid, name="Milk"):
+    return ProductCard(
+        id=pid,
+        name=name,
+        brand=None,
+        amount="1 l",
+        unit="l",
+        price=27.9,
+        original_price=27.9,
+        unit_price=27.9,
+        currency="CZK",
+        image=f"https://cdn.rohlik.cz/images/grocery/products/{pid}/{pid}.jpg",
+    )
+
+
+class TestFavouriteProducts:
+    async def test_returns_cards_and_total(self, mock_client):
+        mock_client.products.get_favourite_ids = AsyncMock(return_value=[3, 1, 2])
+        mock_client.products.get_cards = AsyncMock(return_value=[_card(3), _card(1)])
+
+        result = await server.get_favourite_products(limit=2)
+
+        assert result["total"] == 3
+        assert [p["id"] for p in result["products"]] == [3, 1]
+        assert result["products"][0]["image"].endswith("/3/3.jpg")
+        # Only the cards that are returned are fetched.
+        mock_client.products.get_cards.assert_awaited_once_with([3, 1], category_type="favorite")
+
+    async def test_large_lists_are_fetched_in_chunks(self, mock_client):
+        ids = list(range(1, 121))
+        mock_client.products.get_favourite_ids = AsyncMock(return_value=ids)
+        mock_client.products.get_cards = AsyncMock(
+            side_effect=lambda chunk, category_type: [_card(pid) for pid in chunk]
+        )
+
+        result = await server.get_favourite_products(limit=500)
+
+        assert [len(c.args[0]) for c in mock_client.products.get_cards.await_args_list] == [
+            50,
+            50,
+            20,
+        ]
+        assert len(result["products"]) == 120
+
+    async def test_no_favourites(self, mock_client):
+        mock_client.products.get_favourite_ids = AsyncMock(return_value=[])
+        mock_client.products.get_cards = AsyncMock()
+
+        assert await server.get_favourite_products() == {"total": 0, "products": []}
+        mock_client.products.get_cards.assert_not_awaited()
+
+    async def test_failures_are_errors(self, mock_client):
+        mock_client.products.get_favourite_ids = AsyncMock(return_value=None)
+        assert "error" in await server.get_favourite_products()
+
+        mock_client.products.get_favourite_ids = AsyncMock(return_value=[1])
+        mock_client.products.get_cards = AsyncMock(return_value=None)
+        assert "error" in await server.get_favourite_products()
+
+        mock_client.products.get_favourite_ids = AsyncMock(
+            side_effect=APIRequestFailedError("relogin failed")
+        )
+        assert await server.get_favourite_products() == {"error": "relogin failed"}
+
+    async def test_invalid_limit_makes_no_request(self, mock_client):
+        mock_client.products.get_favourite_ids = AsyncMock()
+        assert "error" in await server.get_favourite_products(limit=0)
+        mock_client.products.get_favourite_ids.assert_not_awaited()
 
 
 class TestCartTools:
@@ -340,6 +466,35 @@ class TestOrderTools:
         assert result == {"555": {"id": 555, "state": "DELIVERED"}}
         mock_client.orders.get_detail.assert_awaited_once_with(555)
 
+    async def test_get_order_items_bulk(self, mock_client):
+        line = OrderItem(
+            id=1384964,
+            name="Milk",
+            quantity=2,
+            price=55.8,
+            unit_price=27.9,
+            textual_amount="1 l",
+            currency="CZK",
+            image="https://cdn.rohlik.cz/m.jpg",
+        )
+        mock_client.orders.get_items = AsyncMock(side_effect=[[line], None])
+
+        result = await server.get_order_items([555, 556])
+
+        assert result["555"] == [
+            {
+                "id": 1384964,
+                "name": "Milk",
+                "quantity": 2,
+                "price": 55.8,
+                "unit_price": 27.9,
+                "textual_amount": "1 l",
+                "currency": "CZK",
+                "image": "https://cdn.rohlik.cz/m.jpg",
+            }
+        ]
+        assert result["556"] is None
+
 
 class TestAccountAndDeliveryTools:
     async def test_none_result_returns_message(self, mock_client):
@@ -434,6 +589,9 @@ class TestServerMetadata:
         assert "get_weekly_sales" in names
         assert "get_delivery_addresses" in names
         assert "get_delivery_announcements" in names
+        assert "get_favourite_products" in names
+        assert "get_order_items" in names
+        assert "get_next_delivery_slots" in names
 
     async def test_call_tool_in_memory(self, mock_client):
         """End-to-end: invoke a tool through the FastMCP client."""
@@ -638,7 +796,7 @@ def _stub_overview(client, **overrides):
         ("account", "get_bags_info"): None,
         ("account", "get_announcements"): None,
         ("delivery", "get_timeslot_reservation"): None,
-        ("delivery", "get_next_slots"): None,
+        ("delivery", "get_slots"): [],
     }
     for (service, method), value in defaults.items():
         mock = overrides.get(method)
@@ -662,7 +820,13 @@ class TestAccountOverview:
                 )
             ),
             get_premium_profile=AsyncMock(return_value={"active": True}),
-            get_next_slots=AsyncMock(return_value={"slot": "today"}),
+            get_slots=AsyncMock(
+                return_value=[
+                    _slot(10, free=0),  # booked out
+                    _slot(10, minutes=15),  # a 15-minute window
+                    _slot(11),
+                ]
+            ),
         )
 
         result = await server.get_account_overview()
@@ -679,6 +843,16 @@ class TestAccountOverview:
         assert result["upcoming_orders"] == []
         assert result["next_delivery"] is None
         mock_client.orders.get_delivery_tracking.assert_not_awaited()
+        # The soonest bookable one-hour window, in the shop's local time.
+        assert result["next_delivery_slot"]["since"] == "2026-12-14T12:00:00+01:00"
+        assert result["next_delivery_slot"]["available"] is True
+
+    async def test_next_delivery_slot_states(self, mock_client):
+        _stub_overview(mock_client)
+        assert (await server.get_account_overview())["next_delivery_slot"] is None
+
+        _stub_overview(mock_client, get_slots=AsyncMock(return_value=None))
+        assert "error" in (await server.get_account_overview())["next_delivery_slot"]
 
     async def test_names_the_shop(self, mock_client, monkeypatch):
         _stub_overview(mock_client)
@@ -782,3 +956,78 @@ class TestAccountOverview:
 
         with pytest.raises(RuntimeError, match="boom"):
             await server.get_account_overview()
+
+
+def _slot(hour, minutes=60, free=50, date="2026-12-14", premium=False):
+    """A delivery window on ``date`` starting at ``hour`` UTC."""
+    since = datetime(2026, 12, 14, hour, 0, tzinfo=UTC)
+    return DeliverySlot(
+        id=hour * 100 + minutes,
+        type="ON_TIME" if minutes == 15 else "VIRTUAL",
+        date=date,
+        day_label="Monday",
+        since=since,
+        till=since + timedelta(minutes=minutes),
+        window=f"{hour}:00",
+        minutes=minutes,
+        free_percent=free,
+        capacity_message="Free" if free else "Full",
+        price=49.0,
+        premium=premium,
+        reservable=True,
+    )
+
+
+class TestDeliverySlots:
+    async def test_defaults_list_free_one_hour_windows_in_shop_time(self, mock_client):
+        mock_client.delivery.get_slots = AsyncMock(
+            return_value=[_slot(9, free=0), _slot(9, minutes=15), _slot(10), _slot(11)]
+        )
+
+        result = await server.get_next_delivery_slots()
+
+        assert result["timezone"] == "Europe/Prague"
+        assert result["currency"] == "CZK"
+        assert result["total_matching"] == 2
+        first = result["slots"][0]
+        assert first["since"] == "2026-12-14T11:00:00+01:00"
+        assert first["till"] == "2026-12-14T12:00:00+01:00"
+        assert first["available"] is True
+        assert first["price"] == 49.0
+        json.dumps(result)
+
+    async def test_filters(self, mock_client):
+        mock_client.delivery.get_slots = AsyncMock(
+            return_value=[
+                _slot(9, free=0),
+                _slot(9, minutes=15),
+                _slot(10, date="2026-12-15"),
+            ]
+        )
+
+        everything = await server.get_next_delivery_slots(
+            only_available=False, include_15_minute=True
+        )
+        assert everything["total_matching"] == 3
+
+        one_day = await server.get_next_delivery_slots(date="2026-12-15")
+        assert [s["date"] for s in one_day["slots"]] == ["2026-12-15"]
+
+        limited = await server.get_next_delivery_slots(
+            only_available=False, include_15_minute=True, limit=1
+        )
+        assert (limited["total_matching"], len(limited["slots"])) == (3, 1)
+
+    @pytest.mark.parametrize("kwargs", [{"date": "14.12.2026"}, {"limit": 0}])
+    async def test_invalid_input_makes_no_request(self, mock_client, kwargs):
+        mock_client.delivery.get_slots = AsyncMock()
+
+        assert "error" in await server.get_next_delivery_slots(**kwargs)
+        mock_client.delivery.get_slots.assert_not_awaited()
+
+    async def test_failures_are_errors(self, mock_client):
+        mock_client.delivery.get_slots = AsyncMock(return_value=None)
+        assert "error" in await server.get_next_delivery_slots()
+
+        mock_client.delivery.get_slots = AsyncMock(side_effect=APIRequestFailedError("down"))
+        assert await server.get_next_delivery_slots() == {"error": "down"}

@@ -19,6 +19,7 @@ _OPTIONAL_VARS = (
     "ROHLIK_MCP_PATH",
     "ROHLIK_CLIENT_TTL",
     "ROHLIK_MAX_CLIENTS",
+    "ROHLIK_INCLUDE_IMAGES",
 )
 
 
@@ -43,6 +44,7 @@ def test_from_env_needs_no_credentials(monkeypatch):
     assert config.path == "/mcp/"
     assert config.client_ttl == 900.0
     assert config.max_clients == 50
+    assert config.include_images is True
 
 
 def test_from_env_reads_optional_overrides(monkeypatch):
@@ -52,6 +54,7 @@ def test_from_env_reads_optional_overrides(monkeypatch):
     monkeypatch.setenv("ROHLIK_MCP_PORT", "9001")
     monkeypatch.setenv("ROHLIK_CLIENT_TTL", "300")
     monkeypatch.setenv("ROHLIK_MAX_CLIENTS", "5")
+    monkeypatch.setenv("ROHLIK_INCLUDE_IMAGES", "false")
 
     config = ServerConfig.from_env()
 
@@ -60,6 +63,26 @@ def test_from_env_reads_optional_overrides(monkeypatch):
     assert config.port == 9001
     assert config.client_ttl == 300.0
     assert config.max_clients == 5
+    assert config.include_images is False
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("1", True), (" Yes ", True), ("ON", True), ("0", False), ("no", False), ("", True)],
+)
+def test_include_images_spellings(monkeypatch, raw, expected):
+    _clear_env(monkeypatch)
+    monkeypatch.setenv("ROHLIK_INCLUDE_IMAGES", raw)
+
+    assert ServerConfig.from_env().include_images is expected
+
+
+def test_include_images_typo_fails_at_startup(monkeypatch):
+    _clear_env(monkeypatch)
+    monkeypatch.setenv("ROHLIK_INCLUDE_IMAGES", "flase")
+
+    with pytest.raises(ValueError, match="ROHLIK_INCLUDE_IMAGES"):
+        ServerConfig.from_env()
 
 
 def test_client_ttl_is_floored(monkeypatch):
@@ -148,6 +171,9 @@ class TestResolveShop:
         for requested in (None, "de"):
             shop = resolve_shop(config, requested)
             assert (shop.code, shop.base_url, shop.currency) == ("de", "https://proxy.test", "EUR")
+            # Everything but the URL is the shop's own, the image CDN included.
+            assert shop.timezone == "Europe/Berlin"
+            assert shop.cdn_url == "https://cdn.knuspr.de"
 
     def test_pinned_url_refuses_another_shop(self):
         """The pin cannot be honoured for another shop, so say so rather than ignore it."""
