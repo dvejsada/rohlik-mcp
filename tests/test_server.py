@@ -158,6 +158,16 @@ class TestProductTools:
         assert result["1"]["image"] == "https://cdn.gurkerl.at/images/grocery/products/1/1.jpg"
         assert "imgPath" not in result["1"]
 
+    async def test_get_product_detail_image_follows_a_pinned_url(self, mock_client, monkeypatch):
+        """Same host as the library gives the typed models, so tools agree."""
+        monkeypatch.setenv("ROHLIK_BASE_URL", "https://www.proxy.test")
+        server.get_config.cache_clear()
+        mock_client.products.get_detail = AsyncMock(return_value={"id": 1, "imgPath": "/a.jpg"})
+
+        result = await server.get_product_detail([1])
+
+        assert result["1"]["image"] == "https://cdn.proxy.test/a.jpg"
+
     async def test_get_product_detail_without_images(self, mock_client, monkeypatch):
         monkeypatch.setenv("ROHLIK_INCLUDE_IMAGES", "false")
         server.get_config.cache_clear()
@@ -306,6 +316,17 @@ class TestFavouriteProducts:
             side_effect=APIRequestFailedError("relogin failed")
         )
         assert await server.get_favourite_products() == {"error": "relogin failed"}
+
+    async def test_unreadable_cards_are_an_error(self, mock_client):
+        """A non-JSON 200 makes get_cards raise ValueError (JSONDecodeError)."""
+        mock_client.products.get_favourite_ids = AsyncMock(return_value=[1])
+        mock_client.products.get_cards = AsyncMock(
+            side_effect=json.JSONDecodeError("Expecting value", "<html>", 0)
+        )
+
+        result = await server.get_favourite_products()
+
+        assert "unreadable" in result["error"]
 
     async def test_invalid_limit_makes_no_request(self, mock_client):
         mock_client.products.get_favourite_ids = AsyncMock()
@@ -847,6 +868,18 @@ class TestAccountOverview:
         assert result["next_delivery_slot"]["since"] == "2026-12-14T12:00:00+01:00"
         assert result["next_delivery_slot"]["available"] is True
 
+    async def test_next_delivery_slot_prefers_a_window_open_to_everyone(self, mock_client):
+        _stub_overview(
+            mock_client, get_slots=AsyncMock(return_value=[_slot(9, premium=True), _slot(10)])
+        )
+        slot = (await server.get_account_overview())["next_delivery_slot"]
+        assert (slot["since"], slot["premium"]) == ("2026-12-14T11:00:00+01:00", False)
+
+        # A members-only window is still better than none, and says what it is.
+        _stub_overview(mock_client, get_slots=AsyncMock(return_value=[_slot(9, premium=True)]))
+        slot = (await server.get_account_overview())["next_delivery_slot"]
+        assert (slot["since"], slot["premium"]) == ("2026-12-14T10:00:00+01:00", True)
+
     async def test_next_delivery_slot_states(self, mock_client):
         _stub_overview(mock_client)
         assert (await server.get_account_overview())["next_delivery_slot"] is None
@@ -1017,6 +1050,15 @@ class TestDeliverySlots:
             only_available=False, include_15_minute=True, limit=1
         )
         assert (limited["total_matching"], len(limited["slots"])) == (3, 1)
+
+    async def test_unpadded_date_matches_the_shops_padded_one(self, mock_client):
+        mock_client.delivery.get_slots = AsyncMock(
+            return_value=[_slot(9, date="2026-12-05"), _slot(10, date="2026-12-06")]
+        )
+
+        result = await server.get_next_delivery_slots(date=" 2026-12-5 ")
+
+        assert [s["date"] for s in result["slots"]] == ["2026-12-05"]
 
     @pytest.mark.parametrize("kwargs", [{"date": "14.12.2026"}, {"limit": 0}])
     async def test_invalid_input_makes_no_request(self, mock_client, kwargs):

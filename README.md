@@ -260,6 +260,7 @@ Built on rohlik-api 0.6.0. Tool names are unchanged and two tools are new
   default only bookable one-hour windows are listed; see its parameters.
 - **`get_account_overview`**: `next_delivery_slot` is now the soonest bookable
   one-hour window in the same form (or `null`), not the raw timeslot response.
+  A window open to every customer is preferred over a members-only one.
 - **`get_product_detail`** keeps the product's first picture as `image`.
 - Products, cart lines, recipes and ingredients gain an `image` URL (see
   `ROHLIK_INCLUDE_IMAGES`).
@@ -299,7 +300,7 @@ variables:
 | -------- | ------- | ----------- |
 | `ROHLIK_MCP_AUTH_TOKEN` | — | Bearer token clients must present; auth is disabled when unset |
 | `ROHLIK_SITE` | `cz` | Default shop when a request has no `X-Rohlik-Site` header: `cz`, `de`, `at`, `hu` or `ro`. An unknown code stops the server at startup |
-| `ROHLIK_BASE_URL` | — | Advanced: sends every request to this URL (e.g. a proxy) instead of the shop's own. The server then serves only its `ROHLIK_SITE` shop, and a request asking for another is refused. A shop's own address (e.g. `https://www.knuspr.de`, the old way to pick a shop) is read as `ROHLIK_SITE` for that shop instead, with no pin |
+| `ROHLIK_BASE_URL` | — | Advanced: sends every request to this URL (e.g. a proxy) instead of the shop's own. The server then serves only its `ROHLIK_SITE` shop, and a request asking for another is refused. A shop's own address (e.g. `https://www.knuspr.de`, the old way to pick a shop) is read as `ROHLIK_SITE` for that shop instead, with no pin. Image links are derived from this URL too (`www.` becomes `cdn.`), as rohlik-api does |
 | `ROHLIK_TIMEOUT` | `30` | Request timeout (seconds) |
 | `ROHLIK_MCP_HOST` | `0.0.0.0` | HTTP bind host |
 | `ROHLIK_MCP_PORT` | `8000` | HTTP bind port |

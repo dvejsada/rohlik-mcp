@@ -457,8 +457,13 @@ def _first_image(raw: dict[str, Any], cdn_url: str) -> str | None:
 
 
 def _shop_cdn(shop: Site) -> str:
-    """The shop's image CDN, derived from its URL when ``Site`` names none."""
-    return shop.cdn_url or cdn_url_for(shop.base_url)
+    """The image CDN the library uses for ``shop``'s typed models.
+
+    Derived from the base URL the client talks to, exactly as rohlik-api does
+    it, so every tool links pictures to the same host - also when
+    ``ROHLIK_BASE_URL`` pins the server to a proxy.
+    """
+    return cdn_url_for(shop.base_url)
 
 
 @asynccontextmanager
@@ -656,6 +661,11 @@ async def get_favourite_products(limit: int = 50) -> ToolResult:
             cards.extend(chunk)
     except RohlikAPIError as err:
         return {"error": str(err)}
+    except ValueError as err:
+        # get_cards parses the response outside the library's error handling,
+        # so a non-JSON answer (e.g. a maintenance page) raises ValueError.
+        _LOGGER.warning("Unreadable favourite products response: %r", err)
+        return {"error": f"The shop sent an unreadable answer for favourite products: {err}"}
     return {"total": len(ids), "products": _serialize(cards)}
 
 
@@ -678,16 +688,16 @@ def _cart_fields(cart: Cart, shop: Site) -> dict[str, Any]:
     minimum), or either amount is not a number. ``currency`` falls back to the
     shop's when the cart has no items to take it from.
     """
-    fields: dict[str, Any] = _serialize(cart)
-    fields["currency"] = cart.currency or shop.currency
+    out: dict[str, Any] = _serialize(cart)
+    out["currency"] = cart.currency or shop.currency
     minimum, total = cart.minimum_order_price, cart.total_price
     remaining: float | None = None
     # The model does not validate types, so a malformed payload must give
     # "unknown" here rather than a TypeError.
     if _is_number(minimum) and _is_number(total) and minimum > 0:
         remaining = round(max(0.0, minimum - total), 2)
-    fields["remaining_to_minimum"] = remaining
-    return fields
+    out["remaining_to_minimum"] = remaining
+    return out
 
 
 def _is_number(value: object) -> TypeGuard[float]:
@@ -848,7 +858,7 @@ async def get_next_order() -> ToolResult:
 
     Each has its ``id``, delivery slot, order time, item count, total price and
     currency; times are in the shop's timezone. For an order's line items use
-    ``get_order_detail``; for when it will arrive use ``track_delivery``.
+    ``get_order_items``; for when it will arrive use ``track_delivery``.
     """
     client = await get_client()
     tz = _shop_tz(read_shop(get_config()))
@@ -1082,9 +1092,11 @@ async def get_next_delivery_slots(
     ``total_matching`` counts every window that passed the filters, so a value
     above the number returned means ``limit`` cut the list short.
     """
+    day: str | None = None
     if date is not None:
         try:
-            datetime.strptime(date, "%Y-%m-%d")
+            # Normalised, so "2026-12-5" still matches the shop's "2026-12-05".
+            day = datetime.strptime(date.strip(), "%Y-%m-%d").date().isoformat()
         except ValueError:
             return {"error": f"Invalid date {date!r}: use YYYY-MM-DD."}
     if limit < 1:
@@ -1103,7 +1115,7 @@ async def get_next_delivery_slots(
         for slot in slots
         if (include_15_minute or not _is_quarter_hour(slot))
         and (not only_available or slot.available)
-        and (date is None or slot.date == date)
+        and (day is None or slot.date == day)
     ]
     return {
         "timezone": shop.timezone,
@@ -1154,8 +1166,9 @@ async def get_account_overview() -> ToolResult:
     it; ``null`` with no upcoming order), the last order, the cart (with
     ``remaining_to_minimum``), premium profile, reusable-bags info, account
     announcements, the reserved timeslot and the ``next_delivery_slot`` (the
-    soonest bookable one-hour window, as ``get_next_delivery_slots`` gives it;
-    ``null`` when none is free) in a single call. The full delivered-order history is excluded — use
+    soonest bookable one-hour window open to every customer, else the soonest
+    members-only one, as ``get_next_delivery_slots`` gives it; ``null`` when
+    none is free) in a single call. The full delivered-order history is excluded — use
     ``get_delivered_orders`` for that. Prefer the specific tools when only one
     piece of information is needed.
     """
@@ -1209,11 +1222,16 @@ async def get_account_overview() -> ToolResult:
 
 
 def _first_free_slot(slots: list[DeliverySlot] | None, tz: tzinfo) -> dict[str, Any] | None:
-    """The soonest bookable one-hour window of ``slots`` (sorted by the library)."""
+    """The soonest bookable one-hour window of ``slots`` (sorted by the library).
+
+    A window open to every customer is preferred: a members-only (``premium``)
+    one may not be bookable for this account. A premium window is returned
+    only when no other is free, and says so in its ``premium`` flag.
+    """
     if slots is None:
         return {"error": "Cannot fetch delivery slots."}
-    free = (s for s in slots if s.available and not _is_quarter_hour(s))
-    first = next(free, None)
+    free = [s for s in slots if s.available and not _is_quarter_hour(s)]
+    first = next((s for s in free if not s.premium), None) or next(iter(free), None)
     return _format_slot(first, tz) if first is not None else None
 
 
