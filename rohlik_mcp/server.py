@@ -16,6 +16,7 @@ only the user could create a new one.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import math
@@ -29,8 +30,10 @@ from dataclasses import dataclass, field, fields, is_dataclass
 from datetime import datetime, tzinfo
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, TypeGuard
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
+import aiohttp
 import mcp.types as mt
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
@@ -153,6 +156,8 @@ class _AccountClient:
     premium: bool | None = None
     # When the login (or browser session) was last confirmed.
     checked_at: float = 0.0
+    # HTTP session made here for the client, which then leaves closing it to us.
+    http_session: aiohttp.ClientSession | None = None
 
 
 def _premium_from_login(response: Any) -> bool | None:
@@ -263,6 +268,9 @@ async def _close_account_client(entry: _AccountClient) -> None:
         await entry.client.close()
     except Exception as err:  # noqa: BLE001 - teardown must not raise
         _LOGGER.warning("Error closing Rohlik client: %s", err)
+    finally:
+        if entry.http_session is not None:
+            await entry.http_session.close()
 
 
 def _schedule_close(entry: _AccountClient) -> None:
@@ -296,23 +304,43 @@ def _evict_for_room(config: ServerConfig) -> list[_AccountClient]:
     return evicted
 
 
+def _is_ip_url(url: str) -> bool:
+    """Whether ``url`` names its host by IP address."""
+    try:
+        ipaddress.ip_address(urlsplit(url).hostname or "")
+    except ValueError:
+        return False
+    return True
+
+
 def _create_client(
     credentials: Credentials | SessionCookie, shop: Site, config: ServerConfig
-) -> RohlikAPI:
-    """Build an API client; nothing is sent to the shop yet."""
+) -> _AccountClient:
+    """Build an account's API client; nothing is sent to the shop yet."""
     if isinstance(credentials, SessionCookie):
-        return RohlikAPI.from_session_cookie(
+        # aiohttp's default cookie jar ignores cookies for IP addresses, so with
+        # ``ROHLIK_BASE_URL`` set to one the session would never be sent.
+        http_session = (
+            aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True))
+            if _is_ip_url(shop.base_url)
+            else None
+        )
+        client = RohlikAPI.from_session_cookie(
             f"{credentials.name}={credentials.value}",
             base_url=shop.base_url,
             timeout=config.timeout,
             auto_login=False,
+            session=http_session,
         )
-    return RohlikAPI(
-        username=credentials.username,
-        password=credentials.password,
-        base_url=shop.base_url,
-        timeout=config.timeout,
-        auto_login=False,
+        return _AccountClient(client=client, http_session=http_session)
+    return _AccountClient(
+        client=RohlikAPI(
+            username=credentials.username,
+            password=credentials.password,
+            base_url=shop.base_url,
+            timeout=config.timeout,
+            auto_login=False,
+        )
     )
 
 
@@ -338,7 +366,7 @@ async def get_client() -> RohlikAPI:
         entry = _clients.get(key)
         if entry is None:
             evicted = _evict_for_room(config)
-            entry = _AccountClient(client=_create_client(credentials, shop, config))
+            entry = _create_client(credentials, shop, config)
             _clients[key] = entry
         else:
             evicted = []

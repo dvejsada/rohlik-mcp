@@ -26,6 +26,7 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
+    "aiohttp>=3.10",
     "fastmcp>=4.2.9,<5",
     "rohlik-api>=0.7.0,<0.8",
     # IANA timezones for zoneinfo on systems without a system database.

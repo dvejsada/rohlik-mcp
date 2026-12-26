@@ -12,6 +12,7 @@ import hashlib
 import os
 import re
 from dataclasses import dataclass, replace
+from http.cookies import CookieError
 
 from rohlik_api import SITES, Site
 from rohlik_api.session_auth import parse_session_cookie
@@ -139,7 +140,12 @@ class SessionCookie:
             return None
         # The shop's own cookie name is used here rather than left to rohlik-api,
         # which cannot tell the shop from a ``ROHLIK_BASE_URL`` pin.
-        morsel = parse_session_cookie(text, shop.session_cookie)
+        try:
+            morsel = parse_session_cookie(text, shop.session_cookie)
+        except CookieError:
+            # Its message quotes the text, which may hold part of the cookie, so
+            # the original error is not chained either.
+            raise ValueError("The session cookie's name is not valid") from None
         return cls(name=morsel.key, value=morsel.value)
 
     def cache_key(self, base_url: str) -> str:

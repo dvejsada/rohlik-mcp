@@ -6,14 +6,18 @@ so no network access or real credentials are involved.
 
 import asyncio
 import contextlib
+import traceback
 
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 from fastmcp.exceptions import ToolError
 from rohlik_api import (
     SITES,
     APIRequestFailedError,
     InvalidCredentialsError,
     LoginBlockedError,
+    RohlikAPI,
     SessionExpiredError,
 )
 
@@ -51,7 +55,7 @@ class FakeAPI:
         self.cookie = None
 
     @classmethod
-    def from_session_cookie(cls, cookie, base_url, timeout, auto_login):
+    def from_session_cookie(cls, cookie, base_url, timeout, auto_login, session):
         client = cls(None, None, base_url, timeout, auto_login)
         client.cookie = cookie
         return client
@@ -189,6 +193,18 @@ class TestReadCredentials:
         with pytest.raises(ToolError, match=SESSION_HEADER) as err:
             server.read_credentials(SITES["cz"])
         assert "topsecret" not in str(err.value)
+
+    @pytest.mark.parametrize("session", ["PHPSESSION: top=secret", "PHPSESSION topsecret=="])
+    def test_a_malformed_cookie_name_is_reported_without_its_text(self, headers, session):
+        """http.cookies quotes the bad name in an error that is not a ValueError."""
+        headers(session=session)
+
+        with pytest.raises(ToolError, match=f"{SESSION_HEADER} header is not usable") as err:
+            server.read_credentials(SITES["cz"])
+        # The whole chain, as a server log would print it.
+        chain = "".join(traceback.format_exception(err.value))
+        assert "Illegal key" not in chain
+        assert "top" not in str(err.value)
 
 
 class TestGetClient:
@@ -370,6 +386,31 @@ class TestBrowserSession:
 
         assert client.cookie == "PHPSESSION_de-production=abc123"
         assert client.base_url == "https://proxy.test"
+
+    @pytest.mark.parametrize("host", ["127.0.0.1", "localhost"])
+    async def test_the_cookie_is_sent_to_a_pinned_ip_address(
+        self, headers, registry, monkeypatch, host
+    ):
+        """With the real library: aiohttp drops cookies for IP addresses by default."""
+
+        async def account(request):
+            ok = request.cookies.get("PHPSESSION") == "abc123"
+            return web.json_response({"data": {"user": {"id": 1} if ok else None}})
+
+        app = web.Application()
+        app.router.add_get("/services/frontend-service/user", account)
+        async with TestServer(app) as shop:
+            monkeypatch.setattr(server, "RohlikAPI", RohlikAPI)
+            monkeypatch.setenv("ROHLIK_BASE_URL", f"http://{host}:{shop.port}")
+            server.get_config.cache_clear()
+            headers(session="abc123")
+
+            client = await server.get_client()
+            http_session = client.session
+
+            assert client.user_id == 1
+            await server._close_all_clients()
+            assert http_session.closed
 
     async def test_is_checked_again_after_the_interval(self, headers, registry):
         headers(session="abc123")
