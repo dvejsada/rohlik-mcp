@@ -9,10 +9,24 @@ import contextlib
 
 import pytest
 from fastmcp.exceptions import ToolError
-from rohlik_api import InvalidCredentialsError
+from rohlik_api import (
+    SITES,
+    APIRequestFailedError,
+    InvalidCredentialsError,
+    LoginBlockedError,
+    SessionExpiredError,
+)
 
 from rohlik_mcp import server
-from rohlik_mcp.config import PASSWORD_HEADER, SITE_HEADER, USERNAME_HEADER, ServerConfig
+from rohlik_mcp.config import (
+    PASSWORD_HEADER,
+    SESSION_HEADER,
+    SITE_HEADER,
+    USERNAME_HEADER,
+    Credentials,
+    ServerConfig,
+    SessionCookie,
+)
 
 
 class FakeAPI:
@@ -22,6 +36,8 @@ class FakeAPI:
     invalid: set[tuple[str, str]] = set()
     # Premium payload per username in the login response (absent: no membership).
     premium: dict[str, dict] = {}
+    # Error the next sign-ins raise, whatever the credentials.
+    failure: Exception | None = None
 
     def __init__(self, username, password, base_url, timeout, auto_login):
         self.username = username
@@ -32,11 +48,23 @@ class FakeAPI:
         self.is_logged_in = False
         self.login_calls = 0
         self.closed = False
+        self.cookie = None
+
+    @classmethod
+    def from_session_cookie(cls, cookie, base_url, timeout, auto_login):
+        client = cls(None, None, base_url, timeout, auto_login)
+        client.cookie = cookie
+        return client
 
     async def login(self):
         self.login_calls += 1
         # Yield control, so an unsynchronised caller would interleave here.
         await asyncio.sleep(0.01)
+        if FakeAPI.failure is not None:
+            # Like the library: an ended session resets the state, a failed check does not.
+            if isinstance(FakeAPI.failure, SessionExpiredError):
+                self.is_logged_in = False
+            raise FakeAPI.failure
         if (self.username, self.password) in FakeAPI.invalid:
             raise InvalidCredentialsError("Invalid credentials")
         self.is_logged_in = True
@@ -55,6 +83,7 @@ def registry(monkeypatch):
     monkeypatch.setattr(server, "_pending_closes", set())
     monkeypatch.setattr(FakeAPI, "invalid", set())
     monkeypatch.setattr(FakeAPI, "premium", {})
+    monkeypatch.setattr(FakeAPI, "failure", None)
     # Shop settings come from a clean environment, not the developer's shell.
     monkeypatch.delenv("ROHLIK_SITE", raising=False)
     monkeypatch.delenv("ROHLIK_BASE_URL", raising=False)
@@ -69,7 +98,7 @@ def headers(monkeypatch):
     current: dict[str, str] = {}
     monkeypatch.setattr(server, "get_http_headers", lambda: dict(current))
 
-    def _set(username=None, password=None, site=None):
+    def _set(username=None, password=None, site=None, session=None):
         current.clear()
         if username is not None:
             current[USERNAME_HEADER] = username
@@ -77,6 +106,8 @@ def headers(monkeypatch):
             current[PASSWORD_HEADER] = password
         if site is not None:
             current[SITE_HEADER] = site
+        if session is not None:
+            current[SESSION_HEADER] = session
 
     return _set
 
@@ -104,7 +135,7 @@ class TestReadCredentials:
     def test_reads_both_headers(self, headers):
         headers("user@example.com", "secret")
 
-        credentials = server.read_credentials()
+        credentials = server.read_credentials(SITES["cz"])
 
         assert credentials.username == "user@example.com"
         assert credentials.password == "secret"
@@ -112,7 +143,7 @@ class TestReadCredentials:
     def test_strips_whitespace_around_the_username(self, headers):
         headers("  user@example.com  ", "  secret  ")
 
-        credentials = server.read_credentials()
+        credentials = server.read_credentials(SITES["cz"])
 
         assert credentials.username == "user@example.com"
         # The password is taken verbatim - whitespace may be part of it.
@@ -126,14 +157,38 @@ class TestReadCredentials:
         headers(username, password)
 
         with pytest.raises(ToolError, match=USERNAME_HEADER):
-            server.read_credentials()
+            server.read_credentials(SITES["cz"])
 
     def test_no_http_request_reports_missing_credentials(self, monkeypatch):
         """Over stdio there are no headers, so there is nothing to fall back to."""
         monkeypatch.setattr(server, "get_http_headers", dict)
 
         with pytest.raises(ToolError, match="No shop login credentials"):
-            server.read_credentials()
+            server.read_credentials(SITES["cz"])
+
+    def test_session_cookie_replaces_username_and_password(self, headers):
+        headers(session="abc123")
+
+        assert server.read_credentials(SITES["cz"]) == SessionCookie("PHPSESSION", "abc123")
+
+    def test_session_cookie_wins_over_a_password(self, headers):
+        headers("user@example.com", "secret", session="abc123")
+
+        assert isinstance(server.read_credentials(SITES["cz"]), SessionCookie)
+
+    @pytest.mark.parametrize("session", ["", "  ", "{{ROHLIK_SESSION}}"])
+    def test_an_unfilled_session_header_is_ignored(self, headers, session):
+        """Clients may send an optional setting the user left empty."""
+        headers("user@example.com", "secret", session=session)
+
+        assert server.read_credentials(SITES["cz"]) == Credentials("user@example.com", "secret")
+
+    def test_an_unusable_session_cookie_is_reported_without_its_value(self, headers):
+        headers("user@example.com", "secret", session="foo=topsecret; bar=1")
+
+        with pytest.raises(ToolError, match=SESSION_HEADER) as err:
+            server.read_credentials(SITES["cz"])
+        assert "topsecret" not in str(err.value)
 
 
 class TestGetClient:
@@ -285,6 +340,91 @@ class TestGetClient:
             await server.get_client()
 
         assert not registry
+
+
+class TestBrowserSession:
+    async def test_checks_the_session_once_and_caches_the_client(self, headers, registry):
+        headers(session="abc123")
+
+        first = await server.get_client()
+        second = await server.get_client()
+
+        assert first is second
+        assert first.cookie == "PHPSESSION=abc123"
+        assert first.login_calls == 1
+        assert first.auto_login is False
+
+    async def test_the_same_cookie_copied_differently_is_one_session(self, headers, registry):
+        for text in ("abc123", "PHPSESSION=abc123", "Cookie: x=1; PHPSESSION=abc123; y=2"):
+            headers(session=text)
+            await server.get_client()
+
+        assert len(registry) == 1
+
+    async def test_uses_the_shop_s_cookie_name_even_when_pinned(self, headers, monkeypatch):
+        monkeypatch.setenv("ROHLIK_SITE", "de")
+        monkeypatch.setenv("ROHLIK_BASE_URL", "https://proxy.test")
+        headers(session="abc123")
+
+        client = await server.get_client()
+
+        assert client.cookie == "PHPSESSION_de-production=abc123"
+        assert client.base_url == "https://proxy.test"
+
+    async def test_is_checked_again_after_the_interval(self, headers, registry):
+        headers(session="abc123")
+        client = await server.get_client()
+        next(iter(registry.values())).checked_at -= server._SESSION_CHECK_INTERVAL
+
+        await server.get_client()
+        await server.get_client()
+
+        assert client.login_calls == 2
+
+    async def test_a_password_login_is_not_checked_again(self, headers, registry):
+        headers("user@example.com", "secret")
+        client = await server.get_client()
+        next(iter(registry.values())).checked_at -= 10_000
+
+        await server.get_client()
+
+        assert client.login_calls == 1
+
+    async def test_an_ended_session_says_what_to_do_and_is_dropped(self, headers, registry):
+        headers(session="abc123")
+        await server.get_client()
+        next(iter(registry.values())).checked_at -= server._SESSION_CHECK_INTERVAL
+        FakeAPI.failure = SessionExpiredError("The session is not logged in.")
+
+        for _ in range(2):
+            with pytest.raises(ToolError, match=f"new session cookie in the {SESSION_HEADER}"):
+                await server.get_client()
+
+        assert not registry
+        await _drain_background_closes()
+
+    async def test_a_failed_check_keeps_the_client(self, headers, registry):
+        """The shop being unreachable says nothing about the session."""
+        headers(session="abc123")
+        client = await server.get_client()
+        next(iter(registry.values())).checked_at -= server._SESSION_CHECK_INTERVAL
+        FakeAPI.failure = APIRequestFailedError("Could not check the session")
+
+        with pytest.raises(ToolError, match="Could not check the session"):
+            await server.get_client()
+
+        FakeAPI.failure = None
+        assert await server.get_client() is client
+        assert not client.closed
+
+    async def test_a_blocked_password_login_points_to_the_session(self, headers, registry):
+        FakeAPI.failure = LoginBlockedError("The shop refused the login: turnstile")
+        headers("user@example.com", "secret")
+
+        with pytest.raises(ToolError, match=f"turnstile.*{SESSION_HEADER}"):
+            await server.get_client()
+
+        await _drain_background_closes()
 
 
 class TestEviction:

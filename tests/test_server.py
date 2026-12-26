@@ -21,6 +21,7 @@ from rohlik_api import (
     OrderItem,
     ProductCard,
     ProductComposition,
+    SessionExpiredError,
     UpcomingOrder,
 )
 
@@ -530,6 +531,14 @@ class TestCartTools:
         mock_client.cart.delete_item = AsyncMock(side_effect=[None, APIRequestFailedError("boom")])
         result = await server.remove_from_cart(["f1", "f2"])
         assert result == {"removed": ["f1"], "failed": ["f2"]}
+        assert mock_client.cart.delete_item.await_count == 2
+
+    async def test_remove_from_cart_stops_when_the_session_has_ended(self, mock_client):
+        mock_client.cart.delete_item = AsyncMock(side_effect=[None, SessionExpiredError("ended")])
+        result = await server.remove_from_cart(["f1", "f2", "f3"])
+        assert result["removed"] == ["f1"]
+        assert result["failed"] == ["f2", "f3"]
+        assert "x-rohlik-session" in result["error"]
         assert mock_client.cart.delete_item.await_count == 2
 
 

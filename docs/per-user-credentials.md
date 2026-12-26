@@ -2,7 +2,8 @@
 
 Status: **implemented in 0.5.0.** Kept as the rationale behind the design; see
 the README for how to use it. Environment-based credentials were dropped
-outright, with no backwards-compatible fallback.
+outright, with no backwards-compatible fallback. Since 0.8.0 a request may carry a
+browser session cookie (`X-Rohlik-Session`) instead of a username and password.
 Scope: (1) can the server accept per-user credentials instead of env vars, and be
 driven from LibreChat user vars? (2) do successive tool calls from one user cause
 a login/logout per call?

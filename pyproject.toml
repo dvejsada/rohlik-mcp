@@ -27,7 +27,7 @@ classifiers = [
 ]
 dependencies = [
     "fastmcp>=4.2.9,<5",
-    "rohlik-api>=0.6.0,<0.7",
+    "rohlik-api>=0.7.0,<0.8",
     # IANA timezones for zoneinfo on systems without a system database.
     "tzdata>=2026.6",
 ]
