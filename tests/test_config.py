@@ -7,6 +7,7 @@ from rohlik_mcp.config import (
     Credentials,
     InvalidSiteError,
     ServerConfig,
+    SessionCookie,
     resolve_shop,
 )
 
@@ -124,6 +125,18 @@ class TestCredentials:
 
     def test_repr_redacts_the_password(self):
         assert "secret" not in repr(Credentials("user@example.com", "secret"))
+
+    def test_session_key_covers_the_cookie_and_the_shop(self):
+        base = "https://www.rohlik.cz"
+        key = SessionCookie("PHPSESSION", "secret").cache_key(base)
+
+        assert "secret" not in key
+        assert key != SessionCookie("PHPSESSION", "guess").cache_key(base)
+        assert key != SessionCookie("PHPSESSION", "secret").cache_key("https://b.test")
+        assert key != Credentials("PHPSESSION", "secret").cache_key(base)
+
+    def test_repr_redacts_the_session_cookie(self):
+        assert "secret" not in repr(SessionCookie("PHPSESSION", "secret"))
 
 
 def test_from_env_reads_the_default_site(monkeypatch):

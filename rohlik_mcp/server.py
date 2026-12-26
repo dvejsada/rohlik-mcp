@@ -2,18 +2,21 @@
 
 Rohlík.cz, Knuspr.de, Gurkerl.at, Kifli.hu and Sezamo.ro run the same API.
 Credentials are supplied **per request** by the calling client, as the
-``X-Rohlik-Username`` / ``X-Rohlik-Password`` headers, plus an optional
-``X-Rohlik-Site`` header choosing the shop, so one server can serve many
-accounts (see :mod:`rohlik_mcp.config`). A :class:`~rohlik_api.RohlikAPI`
+``X-Rohlik-Username`` / ``X-Rohlik-Password`` headers or as the session cookie
+of a browser login in ``X-Rohlik-Session``, plus an optional ``X-Rohlik-Site``
+header choosing the shop, so one server can serve many accounts (see
+:mod:`rohlik_mcp.config`). A :class:`~rohlik_api.RohlikAPI`
 client is created per account and shop and cached, keyed by a hash of the
 credentials and the shop URL, so successive tool calls from one user reuse a
 single logged-in session. Idle clients are logged out and closed by a
-background reaper.
+background reaper; a browser session is only forgotten, never logged out, as
+only the user could create a new one.
 """
 
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import math
@@ -27,8 +30,10 @@ from dataclasses import dataclass, field, fields, is_dataclass
 from datetime import datetime, tzinfo
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, TypeGuard
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
+import aiohttp
 import mcp.types as mt
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
@@ -40,10 +45,12 @@ from rohlik_api import (
     DeliverySlot,
     DeliveryTracking,
     Endpoints,
+    LoginBlockedError,
     NextDelivery,
     ProductCard,
     RohlikAPI,
     RohlikAPIError,
+    SessionExpiredError,
     Site,
     UpcomingOrder,
     cdn_url_for,
@@ -53,11 +60,13 @@ from rohlik_api.http_client import HTTP_ERRORS
 
 from .config import (
     PASSWORD_HEADER,
+    SESSION_HEADER,
     SITE_HEADER,
     USERNAME_HEADER,
     Credentials,
     InvalidSiteError,
     ServerConfig,
+    SessionCookie,
     resolve_shop,
 )
 
@@ -81,18 +90,46 @@ _SHOP_ERRORS: tuple[type[Exception], ...] = (
 )
 
 
+# Errors only the user can fix: any further call for the account fails too.
+_SIGN_IN_ERRORS: tuple[type[Exception], ...] = (SessionExpiredError, LoginBlockedError)
+
+
+def _error_text(err: BaseException) -> str:
+    """Describe one of :data:`_SHOP_ERRORS`, saying what to do where the user can act."""
+    if isinstance(err, SessionExpiredError):
+        return (
+            "The browser session is not (or no longer) logged in. Trying again does not "
+            "help: the user has to log in to the shop in a browser and put the new session "
+            f"cookie in the {SESSION_HEADER} header of this server's settings."
+        )
+    if isinstance(err, LoginBlockedError):
+        return (
+            f"{err}. The shop currently blocks password logins from apps, so the password "
+            "may well be right and trying again does not help. As an alternative the user "
+            f"can send the session cookie of a browser login in the {SESSION_HEADER} header "
+            "(see the server's README)."
+        )
+    if isinstance(err, RohlikAPIError):
+        return str(err)
+    return f"The shop sent an unreadable answer: {err}"
+
+
 def _shop_error(err: BaseException) -> dict[str, str]:
     """The ``{"error": ...}`` result for one of :data:`_SHOP_ERRORS`."""
-    if isinstance(err, RohlikAPIError):
-        return {"error": str(err)}
-    return {"error": f"The shop sent an unreadable answer: {err}"}
+    return {"error": _error_text(err)}
 
 
 _MISSING_CREDENTIALS_MESSAGE = (
     "No shop login credentials were supplied. This server takes them per request, "
-    f"as the {USERNAME_HEADER} and {PASSWORD_HEADER} headers - set them in your "
-    "MCP client's settings for this server."
+    f"as the {USERNAME_HEADER} and {PASSWORD_HEADER} headers or as a browser session "
+    f"cookie in the {SESSION_HEADER} header - set them in your MCP client's settings "
+    "for this server."
 )
+
+# How long a browser session is trusted before a tool call checks it again, in
+# seconds. The shop answers an ended session with empty data rather than an error,
+# so without the check a tool would report e.g. an empty cart.
+_SESSION_CHECK_INTERVAL = 60.0
 
 
 # ``eq=False`` so ``==`` is identity. Entries are only ever compared to find a
@@ -117,6 +154,10 @@ class _AccountClient:
     # Whether the account has premium membership, read from the login response
     # (``data.user.premium.active``); None until logged in or if not reported.
     premium: bool | None = None
+    # When the login (or browser session) was last confirmed.
+    checked_at: float = 0.0
+    # HTTP session made here for the client, which then leaves closing it to us.
+    http_session: aiohttp.ClientSession | None = None
 
 
 def _premium_from_login(response: Any) -> bool | None:
@@ -181,14 +222,24 @@ def get_config() -> ServerConfig:
     return ServerConfig.from_env()
 
 
-def read_credentials() -> Credentials:
-    """Read the caller's shop credentials from the current request headers.
+def read_credentials(shop: Site) -> Credentials | SessionCookie:
+    """Read the caller's credentials for ``shop`` from the current request headers.
+
+    A browser session wins over a username and password sent with it: the user
+    set it up on purpose, usually because the password login is blocked.
 
     Raises:
-        ToolError: If either header is missing or empty. A ``ToolError`` message
-            reaches the client verbatim, so the user is told what to fix.
+        ToolError: If there is neither a session cookie nor a username and
+            password, or the cookie is unusable. A ``ToolError`` message reaches
+            the client verbatim, so the user is told what to fix.
     """
     headers = get_http_headers()
+    try:
+        session = SessionCookie.from_header(headers.get(SESSION_HEADER), shop)
+    except ValueError as err:
+        raise ToolError(f"The {SESSION_HEADER} header is not usable: {err}.") from err
+    if session is not None:
+        return session
     # Only the username is stripped: surrounding whitespace there is a paste
     # artefact, whereas a password is taken exactly as given.
     username = headers.get(USERNAME_HEADER, "").strip()
@@ -217,6 +268,9 @@ async def _close_account_client(entry: _AccountClient) -> None:
         await entry.client.close()
     except Exception as err:  # noqa: BLE001 - teardown must not raise
         _LOGGER.warning("Error closing Rohlik client: %s", err)
+    finally:
+        if entry.http_session is not None:
+            await entry.http_session.close()
 
 
 def _schedule_close(entry: _AccountClient) -> None:
@@ -250,19 +304,61 @@ def _evict_for_room(config: ServerConfig) -> list[_AccountClient]:
     return evicted
 
 
+def _is_ip_url(url: str) -> bool:
+    """Whether ``url`` names its host by IP address."""
+    try:
+        ipaddress.ip_address(urlsplit(url).hostname or "")
+    except ValueError:
+        return False
+    return True
+
+
+def _create_client(
+    credentials: Credentials | SessionCookie, shop: Site, config: ServerConfig
+) -> _AccountClient:
+    """Build an account's API client; nothing is sent to the shop yet."""
+    if isinstance(credentials, SessionCookie):
+        # aiohttp's default cookie jar ignores cookies for IP addresses, so with
+        # ``ROHLIK_BASE_URL`` set to one the session would never be sent.
+        http_session = (
+            aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True))
+            if _is_ip_url(shop.base_url)
+            else None
+        )
+        client = RohlikAPI.from_session_cookie(
+            f"{credentials.name}={credentials.value}",
+            base_url=shop.base_url,
+            timeout=config.timeout,
+            auto_login=False,
+            session=http_session,
+        )
+        return _AccountClient(client=client, http_session=http_session)
+    return _AccountClient(
+        client=RohlikAPI(
+            username=credentials.username,
+            password=credentials.password,
+            base_url=shop.base_url,
+            timeout=config.timeout,
+            auto_login=False,
+        )
+    )
+
+
 async def get_client() -> RohlikAPI:
     """Return a logged-in API client for the credentials on the current request.
 
     The client is cached per account, so a run of tool calls from one user costs
-    a single login rather than one per call.
+    a single login rather than one per call. A browser session is checked again
+    every ``_SESSION_CHECK_INTERVAL`` seconds.
 
     Raises:
         ToolError: If credentials are missing from the request, the requested
-            shop is unknown, or the shop rejects the credentials.
+            shop is unknown, the shop rejects the credentials, or the browser
+            session has ended.
     """
     config = get_config()
-    credentials = read_credentials()
     shop = read_shop(config)
+    credentials = read_credentials(shop)
     # The URL is part of the key, so one email on two shops gets two sessions.
     key = credentials.cache_key(shop.base_url)
 
@@ -270,15 +366,7 @@ async def get_client() -> RohlikAPI:
         entry = _clients.get(key)
         if entry is None:
             evicted = _evict_for_room(config)
-            entry = _AccountClient(
-                client=RohlikAPI(
-                    username=credentials.username,
-                    password=credentials.password,
-                    base_url=shop.base_url,
-                    timeout=config.timeout,
-                    auto_login=False,
-                )
-            )
+            entry = _create_client(credentials, shop, config)
             _clients[key] = entry
         else:
             evicted = []
@@ -294,17 +382,27 @@ async def get_client() -> RohlikAPI:
         _schedule_close(victim)
 
     async with entry.lock:
-        if not entry.client.is_logged_in:
+        was_logged_in = entry.client.is_logged_in
+        recheck = (
+            isinstance(credentials, SessionCookie)
+            and time.monotonic() - entry.checked_at >= _SESSION_CHECK_INTERVAL
+        )
+        if not was_logged_in or recheck:
             try:
+                # For a browser session this asks the shop whose session it is.
                 entry.premium = _premium_from_login(await entry.client.login())
             except _SHOP_ERRORS as err:
                 # Drop the entry so a corrected password is not shadowed by a
-                # cached client that can never log in.
-                async with _registry_lock:
-                    if _clients.get(key) is entry:
-                        del _clients[key]
-                _schedule_close(entry)
-                raise ToolError(f"{shop.name} login failed: {err}") from err
+                # cached client that can never log in. A session that was fine
+                # until now stays, as other calls may still be using the client;
+                # the next call drops it if it has really ended.
+                if not was_logged_in:
+                    async with _registry_lock:
+                        if _clients.get(key) is entry:
+                            del _clients[key]
+                    _schedule_close(entry)
+                raise ToolError(f"{shop.name} login failed: {_error_text(err)}") from err
+            entry.checked_at = time.monotonic()
 
     entry.last_used = time.monotonic()
     return entry.client
@@ -905,7 +1003,8 @@ async def remove_from_cart(cart_item_ids: list[str]) -> ToolResult:
     Args:
         cart_item_ids: The cart-line IDs (``orderFieldId``) to remove.
 
-    Returns the IDs that were removed and any that failed.
+    Returns the IDs that were removed and any that failed, with an ``error`` if
+    the account is no longer signed in.
     """
     client = await get_client()
     removed: list[str] = []
@@ -915,6 +1014,10 @@ async def remove_from_cart(cart_item_ids: list[str]) -> ToolResult:
         try:
             await client.cart.delete_item(cart_item_id)
             removed.append(cart_item_id)
+        except _SIGN_IN_ERRORS as err:
+            # The remaining removals cannot work either, so stop and say why.
+            failed.extend(cart_item_ids[len(removed) + len(failed) :])
+            return {"removed": removed, "failed": failed, **_shop_error(err)}
         except _SHOP_ERRORS:
             failed.append(cart_item_id)
     return {"removed": removed, "failed": failed}

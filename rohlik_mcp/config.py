@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 from dataclasses import dataclass, replace
+from http.cookies import CookieError
 
 from rohlik_api import SITES, Site
+from rohlik_api.session_auth import parse_session_cookie
 
 DEFAULT_SITE = "cz"
 DEFAULT_TIMEOUT = 30.0
@@ -32,6 +35,8 @@ MIN_CLIENT_TTL = 60.0
 # header names, so these are compared in lowercase.
 USERNAME_HEADER = "x-rohlik-username"
 PASSWORD_HEADER = "x-rohlik-password"
+# Alternative to the two above: the session cookie of a browser login (experimental).
+SESSION_HEADER = "x-rohlik-session"
 # Optional header choosing the shop for one request, e.g. ``de`` for Knuspr.de.
 SITE_HEADER = "x-rohlik-site"
 
@@ -77,6 +82,15 @@ def _env_bool(name: str, default: bool) -> bool:
     raise ValueError(f"{name} must be true or false, not {raw!r}.")
 
 
+def _hash_parts(*parts: str) -> str:
+    """Hash ``parts`` into one opaque key; the separator keeps them distinct."""
+    digest = hashlib.sha256()
+    for part in parts:
+        digest.update(part.encode("utf-8"))
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
 @dataclass(frozen=True, slots=True)
 class Credentials:
     """One shop account's credentials, as supplied by a client."""
@@ -92,15 +106,59 @@ class Credentials:
         who supplied that username with *any* password. It is hashed so the
         plaintext never ends up in dict keys, reprs or logs.
         """
-        digest = hashlib.sha256()
-        for part in (self.username, self.password, base_url):
-            digest.update(part.encode("utf-8"))
-            digest.update(b"\0")
-        return digest.hexdigest()
+        return _hash_parts(self.username, self.password, base_url)
 
     def __repr__(self) -> str:  # pragma: no cover - trivial
         """Redact the password so an accidental log line cannot leak it."""
         return f"Credentials(username={self.username!r}, password=<redacted>)"
+
+
+# A ``{{VARIABLE}}`` the MCP client left in place because the user has not set it.
+_UNFILLED_PLACEHOLDER = re.compile(r"\{\{[^{}]*\}\}")
+
+
+@dataclass(frozen=True, slots=True)
+class SessionCookie:
+    """The session cookie of a shop login made in a browser, as supplied by a client."""
+
+    name: str
+    value: str
+
+    @classmethod
+    def from_header(cls, header: str | None, shop: Site) -> SessionCookie | None:
+        """Read the ``X-Rohlik-Session`` header; None when it is absent or not filled in.
+
+        Accepts what a user may copy from a browser: the bare value, a
+        ``name=value`` pair or a whole ``Cookie`` header.
+
+        Raises:
+            ValueError: If the header holds no usable session cookie. The
+                message never contains the value.
+        """
+        text = (header or "").strip()
+        if not text or _UNFILLED_PLACEHOLDER.fullmatch(text):
+            return None
+        # The shop's own cookie name is used here rather than left to rohlik-api,
+        # which cannot tell the shop from a ``ROHLIK_BASE_URL`` pin.
+        try:
+            morsel = parse_session_cookie(text, shop.session_cookie)
+        except CookieError:
+            # Its message quotes the text, which may hold part of the cookie, so
+            # the original error is not chained either.
+            raise ValueError("The session cookie's name is not valid") from None
+        return cls(name=morsel.key, value=morsel.value)
+
+    def cache_key(self, base_url: str) -> str:
+        """Return an opaque key identifying this session for client caching.
+
+        The empty first part keeps it apart from every :class:`Credentials` key,
+        as those start with a username.
+        """
+        return _hash_parts("", self.name, self.value, base_url)
+
+    def __repr__(self) -> str:
+        """Redact the value: it gives full access to the account."""
+        return f"SessionCookie(name={self.name!r}, value=<redacted>)"
 
 
 @dataclass(slots=True)

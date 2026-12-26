@@ -1,5 +1,17 @@
 # 🛒 Rohlik MCP Server
 
+> ## 🛑 Password login no longer works (December 2026)
+>
+> Due to a change on Rohlik's side, **this server can no longer log in with an
+> e-mail and password**. The shops now require a browser security check
+> (Cloudflare Turnstile) at login, which apps cannot complete. This is confirmed
+> on Rohlik.cz and Knuspr.de; assume the other shops are affected too.
+>
+> As an experimental alternative, version 0.8.0 can use
+> [a session from your browser](#-browser-session-experimental). Follow
+> [HA-RohlikCZ issue #125](https://github.com/dvejsada/HA-RohlikCZ/issues/125)
+> for updates.
+
 **Do your Rohlik.cz grocery shopping by just talking to your AI assistant.**
 Works with the sister shops too: Knuspr.de, Gurkerl.at, Kifli.hu and Sezamo.ro.
 
@@ -95,6 +107,38 @@ way that tool documents:
 }
 ```
 
+### 🍪 Browser session (experimental)
+
+Instead of the e-mail and password, a client can send the session cookie of a
+login you made yourself in a browser, in the **`X-Rohlik-Session`** header:
+
+```json
+"headers": {
+  "X-Rohlik-Session": "value_of_the_session_cookie"
+}
+```
+
+1. Log in to the shop in a **private window**.
+2. Open the developer tools (F12) → *Application* (Chrome, Edge) or *Storage*
+   (Firefox) → *Cookies*, and copy the value of the shop's session cookie:
+
+   | Shop | Cookie name |
+   | ---- | ----------- |
+   | Rohlík.cz, Gurkerl.at, Sezamo.ro | `PHPSESSION` |
+   | Knuspr.de | `PHPSESSION_de-production` |
+   | Kifli.hu | `PHPSESSION_prod` |
+
+3. Close the window **without logging out**; logging out ends the session.
+
+Good to know:
+
+- 🔒 **The cookie gives full access to your account.** Treat it like a password
+  and never post it anywhere.
+- The server never logs this session out. How long a session lasts is not known
+  yet. When it ends, the tools say so, and you need to copy a new cookie.
+- If a request has both a session and an e-mail with password, the session is used.
+- For another shop, add `X-Rohlik-Site` as described below.
+
 ### 🌍 Other shops
 
 The same server works with every Rohlík Group shop. Add an **`X-Rohlik-Site`**
@@ -124,7 +168,8 @@ starts with the shop the call went to and its currency.
 The server logs in once per account and reuses that session for every following
 tool call, so a conversation costs one login rather than one per call. A session
 left unused for 15 minutes is logged out and discarded; the next call simply logs
-in again.
+in again. (A [browser session](#-browser-session-experimental) is never logged out,
+only checked again.)
 
 ### 🧑‍🤝‍🧑 LibreChat (per-user credentials)
 
@@ -156,6 +201,22 @@ Servers declaring `customUserVars` are excluded from LibreChat's app-level
 connections automatically, so it won't try to connect before a user has filled
 theirs in. LibreChat re-resolves the headers before each tool call, so changing
 your password takes effect on the next message.
+
+To offer the [browser session](#-browser-session-experimental) too, add a third
+variable and mark all of them `optional: true`, so each user fills in only what
+they use. LibreChat leaves out the header of an optional variable that is empty:
+
+```yaml
+    headers:
+      X-Rohlik-Session: "{{ROHLIK_SESSION}}"
+      # ... the headers above
+    customUserVars:
+      ROHLIK_SESSION:
+        title: "Rohlik.cz browser session"
+        description: "Value of the PHPSESSION cookie, instead of e-mail and password."
+        optional: true
+      # ... the variables above, each with optional: true
+```
 
 ### 🔑 Authentication (optional)
 
@@ -248,6 +309,18 @@ off with `ROHLIK_INCLUDE_IMAGES=false` to save tokens).
 > ⚠️ **`add_to_cart` and `remove_from_cart` change your real shop cart.**
 > Everything else is read-only.
 
+### ⬆️ Upgrading to 0.8.0
+
+Built on rohlik-api 0.7.0. Nothing changes for clients that send an e-mail and
+password, and no tool changed its name or parameters.
+
+- New `X-Rohlik-Session` header: sign in with a
+  [browser session](#-browser-session-experimental).
+- When the shop blocks a password login, the error now says that the password may
+  be right and what to do instead.
+- **`remove_from_cart`** stops and adds an `error` when the account is no longer
+  signed in.
+
 ### ⬆️ Upgrading to 0.7.0
 
 Built on rohlik-api 0.6.0. Tool names are unchanged and two tools are new
@@ -299,8 +372,8 @@ automations that read these fields:
 ## ⚙️ Configuration
 
 Shop credentials are **not** configured here — they come from each request's
-`X-Rohlik-Username` / `X-Rohlik-Password` headers, with an optional
-`X-Rohlik-Site` header choosing the shop. Everything else is environment
+`X-Rohlik-Username` / `X-Rohlik-Password` headers (or `X-Rohlik-Session`), with an
+optional `X-Rohlik-Site` header choosing the shop. Everything else is environment
 variables:
 
 | Variable | Default | Description |
